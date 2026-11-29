@@ -43,6 +43,7 @@ function dependabotMessage(...entries) {
 const PATCH = 'version-update:semver-patch'
 const MINOR = 'version-update:semver-minor'
 const MAJOR = 'version-update:semver-major'
+const ACTION_SHA = '427e29c94d911626a023a76f402f6dcae1f840b7'
 
 describe('parseUpdatedDependencies', () => {
   it('reads every dependency in a grouped update and strips quotes', () => {
@@ -89,16 +90,28 @@ describe('parseUpdatedDependencies', () => {
 })
 
 describe('classifyUpdate', () => {
+  const commitUpdate = { version: ACTION_SHA, updateType: null }
   const cases = [
-    ['patch and minor updates', [{ updateType: PATCH }, { updateType: MINOR }], true],
-    ['a group with one major update', [{ updateType: PATCH }, { updateType: MAJOR }], false],
-    ['an update without update type', [{ updateType: undefined }], false],
-    ['an update without metadata', null, false],
-    ['an empty list', [], false],
+    ['patch and minor updates', [{ updateType: PATCH }, { updateType: MINOR }], 'npm_and_yarn', true],
+    ['a group with one major update', [{ updateType: PATCH }, { updateType: MAJOR }], 'npm_and_yarn', false],
+    ['an update without update type', [{ updateType: undefined }], 'npm_and_yarn', false],
+    ['an update without metadata', null, 'npm_and_yarn', false],
+    ['an empty list', [], 'npm_and_yarn', false],
+    ['a GitHub Actions update to a new commit', [commitUpdate], 'github_actions', true],
+    ['a GitHub Actions group with a commit and a patch update', [commitUpdate, { updateType: PATCH }], 'github_actions', true],
+    ['a GitHub Actions update to a tag without update type', [{ version: 'v2', updateType: null }], 'github_actions', false],
+    ['a commit update outside GitHub Actions', [commitUpdate], 'gitsubmodule', false],
+    [
+      'a commit update of the repository that holds this workflow',
+      [{ ...commitUpdate, name: 'Navikt/teamesyfo-github-actions-workflows/.github/workflows/dependabot-automerge-v2.yaml' }],
+      'github_actions',
+      false,
+    ],
   ]
-  for (const [name, dependencies, expected] of cases) {
+  for (const [name, dependencies, ecosystem, expected] of cases) {
     it(`${name} -> automerge ${expected}`, () => {
-      assert.equal(classifyUpdate(dependencies).automerge, expected)
+      const named = dependencies?.map((dependency) => ({ name: 'left-pad', ...dependency }))
+      assert.equal(classifyUpdate(named, ecosystem).automerge, expected)
     })
   }
 })
@@ -513,6 +526,12 @@ describe('findMergeCandidates', () => {
     })
   }
 
+  it('selects a GitHub Actions update to a new commit, which has no update type', async () => {
+    const message = dependabotMessage({ name: 'nais/deploy/actions/deploy', version: ACTION_SHA })
+    const { candidates } = await find([dependabotPr({ head: actionsBranch, message })])
+    assert.deepEqual(candidates, [{ number: 1, headSha: HEAD }])
+  })
+
   it('does not select a PR on a scheduled run outside the merge window', async () => {
     const { candidates } = await find([dependabotPr()], { now: SATURDAY })
     assert.deepEqual(candidates, [])
@@ -834,6 +853,11 @@ describe('requestCopilotReviews', () => {
     ['a major update with a maintainer commit on top', withFollowUp({ updateType: MAJOR }), true],
     ['a patch update', dependabotPr(), false],
     ['a patch update with a maintainer commit on top', withFollowUp(), false],
+    [
+      'a GitHub Actions update to a new commit',
+      dependabotPr({ head: actionsBranch, message: dependabotMessage({ name: 'nais/deploy/actions/deploy', version: ACTION_SHA }) }),
+      false,
+    ],
     ['a major update that Copilot reviewed at its head', dependabotPr({ updateType: MAJOR, reviews: [copilotReview(HEAD)] }), false],
     ['a major update with a pending Copilot request', dependabotPr({ updateType: MAJOR, requested_reviewers: [{ login: 'Copilot' }] }), false],
     ['a draft', dependabotPr({ updateType: MAJOR, draft: true }), false],

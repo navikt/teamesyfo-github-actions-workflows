@@ -2,6 +2,8 @@
 
 const DEPENDABOT_LOGIN = 'dependabot[bot]'
 const AUTOMERGEABLE_UPDATE_TYPES = new Set(['version-update:semver-patch', 'version-update:semver-minor'])
+const COMMIT_SHA = /^[0-9a-f]{40}$/
+const SELF_REPOSITORY = 'navikt/teamesyfo-github-actions-workflows'
 const FAILING_CONCLUSIONS = new Set([
   'failure',
   'cancelled',
@@ -65,21 +67,41 @@ function parseUpdatedDependencies(message) {
   return dependencies
 }
 
+function isSelf(name) {
+  const lowerName = name.toLowerCase()
+  return lowerName === SELF_REPOSITORY || lowerName.startsWith(`${SELF_REPOSITORY}/`)
+}
+
 // The one rule for every ecosystem, shared by the merge and the review steps:
 // automerge only when every dependency in the update is a patch or a minor
-// update. Everything else, also a missing update type, needs a review.
-function classifyUpdate(dependencies) {
+// update, or a GitHub action that moves to a new commit. Dependabot gives no
+// update type for an action pinned to a commit without a version comment.
+// Everything else, also any other missing update type, needs a review. An
+// update of this repository always needs a review, because the pin decides
+// which code runs with the App key.
+function classifyUpdate(dependencies, ecosystem) {
   if (!dependencies?.length) {
     return { automerge: false, reason: 'the commit has no Dependabot metadata' }
   }
-  const blocking = dependencies.find((dependency) => !AUTOMERGEABLE_UPDATE_TYPES.has(dependency.updateType))
+  const self = dependencies.find((dependency) => isSelf(dependency.name))
+  if (self) return { automerge: false, reason: `${self.name} is from the repository that holds this workflow` }
+  const isActionCommitUpdate = (dependency) =>
+    ecosystem === 'github_actions' && !dependency.updateType && COMMIT_SHA.test(dependency.version)
+  const blocking = dependencies.find(
+    (dependency) => !AUTOMERGEABLE_UPDATE_TYPES.has(dependency.updateType) && !isActionCommitUpdate(dependency),
+  )
   if (blocking) {
     return {
       automerge: false,
       reason: `${blocking.name ?? 'a dependency'} has update type ${blocking.updateType ?? 'unknown'}`,
     }
   }
-  return { automerge: true, reason: 'all updates are patch or minor' }
+  return { automerge: true, reason: 'all updates are patch, minor or GitHub Actions commit updates' }
+}
+
+// Dependabot names its branches dependabot/<ecosystem>/...
+function dependabotEcosystem(pull) {
+  return pull.head.ref.split('/')[1]
 }
 
 // Check the PR's single commit. The branch activity is checked separately
@@ -254,7 +276,7 @@ async function checkMergeGates({ api, core, expectedHeadSha, windowOpen = true }
   const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number, per_page: 100 })
   const provenance = checkProvenance({ headSha, commits })
   if (!provenance.ok) return provenance
-  const policy = classifyUpdate(parseUpdatedDependencies(commits[0].commit.message))
+  const policy = classifyUpdate(parseUpdatedDependencies(commits[0].commit.message), dependabotEcosystem(pull))
   if (!policy.automerge) return blocked(policy.reason)
   const checks = summarizeChecks(await readChecks({ api, headSha }))
   if (checks.state !== 'success') return blocked(checks.reason)
@@ -566,7 +588,7 @@ async function reasonToSkipCopilotReview({ api, pull }) {
   }
   const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number, per_page: 100 })
   const update = commits.findLast((commit) => commit.author?.login === DEPENDABOT_LOGIN)
-  const policy = classifyUpdate(update && parseUpdatedDependencies(update.commit.message))
+  const policy = classifyUpdate(update && parseUpdatedDependencies(update.commit.message), dependabotEcosystem(pull))
   if (policy.automerge) return policy.reason
   const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number, per_page: 100 })
   if (reviews.some((review) => COPILOT_LOGINS.has(review.user?.login) && review.commit_id === pull.head.sha)) {

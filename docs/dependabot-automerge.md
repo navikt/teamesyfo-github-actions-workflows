@@ -42,11 +42,15 @@ The same rule decides which updates the `automerge` job merges and which updates
 
 | Update | Automerged? | Notes |
 | --- | --- | --- |
-| Patch or minor update, in every ecosystem | ✅ Yes, through the merge queue | All updates in a grouped PR must be patch or minor |
+| Patch or minor update, in every ecosystem | ✅ Yes, through the merge queue | Every update in a grouped PR must be automergeable |
+| GitHub action pinned to a commit that moves to a new commit | ✅ Yes, through the merge queue | Dependabot gives no update type for such an update |
 | Major update, also of GitHub Actions | ❌ No | Copilot review, then a human decides |
+| Update of `navikt/teamesyfo-github-actions-workflows` | ❌ No | Copilot review, then a human decides. The pin decides which code runs with the App key |
 | Update without valid Dependabot metadata in the commit | ❌ No | Copilot review, then a human decides |
 
 The update types come from the metadata block that Dependabot adds to its commit message. Every entry in the block must have a name and a version that are not empty or `null`, and no field may occur twice in an entry. Otherwise the update is left for a human. A major update of a GitHub action can change its inputs, outputs or permissions, so the policy treats it as any other major update.
+
+When a workflow pins an action to a commit without a version comment, Dependabot moves the pin to a newer commit and gives no update type. The policy automerges such an update only in the `github_actions` ecosystem and only when the new version is a full commit SHA. The change between the two commits can be of any size, so use a [cooldown](https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference#cooldown-) in `dependabot.yml`. A missing update type in any other ecosystem leaves the update for a human.
 
 ## When the workflow approves and merges
 
@@ -124,7 +128,7 @@ jobs:
       AUTOMERGE_APP_PRIVATE_KEY: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
 ```
 
-- Pin the workflow to a full commit SHA. The workflow uses the App key, so a change on `main` in this repository should not reach your repository before you update the pin.
+- Pin the workflow to a full commit SHA. The workflow uses the App key, so a change on `main` in this repository should not reach your repository before you update the pin. Dependabot can propose a new pin, but v2 never automerges it.
 - The caller runs both jobs. The permissions above cover both.
 - Add the caller only after you have created and tested the environment (steps 2–3 in the [quick start](#quick-start)). If the environment does not exist when the workflow runs, GitHub creates it without protection rules.
 - The caller must pass the secret by name. Until the [key rotation](#migrate-from-v1), the workflow gets the existing key from the repository secret. After the rotation, the secret exists only in the environment, and the environment secret takes precedence over the secret that the caller passes.
@@ -157,7 +161,7 @@ GitHub Actions updates change files in `.github/workflows/`. Whether the App can
 
 Migrate one repository at a time. Repositories that have not migrated keep running v1 until they do.
 
-v2 merges fewer updates than v1. v1 automerges every GitHub Actions update, also major updates, and merges without a merge queue. v2 merges only patch and minor updates, only through a merge queue, and asks Copilot to review the rest.
+v2 merges fewer updates than v1. v1 automerges every GitHub Actions update, also major updates, and merges without a merge queue. v2 merges only patch and minor updates and actions that move to a new commit, only through a merge queue, and asks Copilot to review the rest.
 
 Both versions use the same App, and every private key of the App can create tokens for all its installations. The migration therefore keeps the existing key, which every repository already has as a repository secret. The App owner replaces it in one step at the end. Until then, any workflow on any branch in these repositories can read the key, so a person with write access to one repository can approve and merge pull requests in every repository where the App is installed. This is the same risk as with v1. The v2 protection of the key, which limits it to the default branch, applies only after the key rotation. Keep the migration short for this reason. In this guide, the App owner is an owner of the `navikt` organization or a person who is App manager for the App. Other members cannot see the App settings, so they cannot create or revoke keys. [GitHub App managers](https://docs.github.com/en/organizations/managing-programmatic-access-to-your-organization/adding-and-removing-github-app-managers-in-your-organization) [GitHub App private keys](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps)
 
@@ -207,7 +211,7 @@ Use a test repository with the App installed, the environment from steps 2–3 i
 1. Require a real CI check that runs on `pull_request` and `merge_group`, and wait for it to pass on the PR head. Record the SHA. Add a second required check with a name that no workflow reports. Confirm that the App has no ruleset or branch protection bypass.
 2. Run the caller on the default branch. Confirm that the find step reports `ready to merge commit <sha>` using the job's `GITHUB_TOKEN`. This also shows that `GITHUB_TOKEN` can read the branch activity and the merge queue setting. Confirm that the PR shows a review by `teamesyfo-automerge[bot]` on that SHA, and that the job log shows `requesting merge queue entry for commit <sha> as teamesyfo-automerge[bot]`. GitHub must not merge the pull request: either GitHub refuses the entry and the job dismisses the new approval, or the queue removes the pull request because the extra check never reports. Record which. A skipped candidate, an earlier lookup failure or an unexplained denial leaves the result inconclusive.
 3. Remove only the extra required check. If the queue removed the pull request, comment `@dependabot rebase` and wait for green checks on the new head commit, because the workflow does not add the same commit to the queue again. Run the caller again. Confirm `added commit <sha> to the merge queue` in the job log, and follow the entry through the queue checks to the merged PR on the default branch.
-4. Repeat step 3 with a patch or minor GitHub Actions update. This verifies that the App can add a pull request that changes `.github/workflows/` to the queue.
+4. Repeat step 3 with a GitHub Actions update that the policy automerges, for example an action that moves to a new commit. This verifies that the App can add a pull request that changes `.github/workflows/` to the queue.
 
 **Copilot review.** Use two major updates: one that needs no code change, and one with a breaking change that affects the repository.
 
