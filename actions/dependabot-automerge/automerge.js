@@ -4,6 +4,8 @@ const DEPENDABOT_LOGIN = 'dependabot[bot]'
 const AUTOMERGEABLE_UPDATE_TYPES = new Set(['version-update:semver-patch', 'version-update:semver-minor'])
 const COMMIT_SHA = /^[0-9a-f]{40}$/
 const SELF_REPOSITORY = 'navikt/teamesyfo-github-actions-workflows'
+// GitHub lists at most this many files of a pull request.
+const MAX_LISTED_FILES = 3000
 const FAILING_CONCLUSIONS = new Set([
   'failure',
   'cancelled',
@@ -99,9 +101,21 @@ function classifyUpdate(dependencies, ecosystem) {
   return { automerge: true, reason: 'all updates are patch, minor or GitHub Actions commit updates' }
 }
 
-// Dependabot names its branches dependabot/<ecosystem>/...
-function dependabotEcosystem(pull) {
-  return pull.head.ref.split('/')[1]
+// Dependabot names its branches dependabot/<ecosystem>/... by default, but a
+// repository can configure the name. GitHub Actions is the only ecosystem with
+// its own rule, so it counts only when every changed file is a workflow or an
+// action manifest. Otherwise the ecosystem is unknown.
+async function dependabotEcosystem({ github, owner, repo, pull_number }, pull) {
+  const ecosystem = pull.head.ref.split('/')[1]
+  if (ecosystem !== 'github_actions') return ecosystem
+  const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number, per_page: 100 })
+  const paths = files.flatMap((file) => [file.filename, file.previous_filename ?? file.filename])
+  const onlyActionFiles = files.length > 0 && files.length < MAX_LISTED_FILES && paths.every(isActionFile)
+  return onlyActionFiles ? ecosystem : null
+}
+
+function isActionFile(path) {
+  return /^\.github\/workflows\/[^/]+\.ya?ml$/.test(path) || /(^|\/)action\.ya?ml$/.test(path)
 }
 
 // Check the PR's single commit. The branch activity is checked separately
@@ -276,7 +290,7 @@ async function checkMergeGates({ api, core, expectedHeadSha, windowOpen = true }
   const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number, per_page: 100 })
   const provenance = checkProvenance({ headSha, commits })
   if (!provenance.ok) return provenance
-  const policy = classifyUpdate(parseUpdatedDependencies(commits[0].commit.message), dependabotEcosystem(pull))
+  const policy = classifyUpdate(parseUpdatedDependencies(commits[0].commit.message), await dependabotEcosystem(api, pull))
   if (!policy.automerge) return blocked(policy.reason)
   const checks = summarizeChecks(await readChecks({ api, headSha }))
   if (checks.state !== 'success') return blocked(checks.reason)
@@ -580,7 +594,9 @@ async function requestCopilotReviews({ github, context, core }) {
 }
 
 // The latest Dependabot commit decides, so a maintainer's follow-up commit
-// neither hides a major update nor turns a patch update into a review.
+// neither hides a major update nor turns a patch update into a review. The files
+// of the whole PR confirm a GitHub Actions update, so a follow-up commit that
+// changes other files sends a GitHub Actions commit update to review.
 async function reasonToSkipCopilotReview({ api, pull }) {
   const { github, owner, repo, pull_number } = api
   if (pull.requested_reviewers?.some((reviewer) => COPILOT_LOGINS.has(reviewer.login))) {
@@ -588,7 +604,7 @@ async function reasonToSkipCopilotReview({ api, pull }) {
   }
   const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number, per_page: 100 })
   const update = commits.findLast((commit) => commit.author?.login === DEPENDABOT_LOGIN)
-  const policy = classifyUpdate(update && parseUpdatedDependencies(update.commit.message), dependabotEcosystem(pull))
+  const policy = classifyUpdate(update && parseUpdatedDependencies(update.commit.message), await dependabotEcosystem(api, pull))
   if (policy.automerge) return policy.reason
   const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number, per_page: 100 })
   const reviewed = reviews

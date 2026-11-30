@@ -310,9 +310,17 @@ function dependabotPr(overrides = {}) {
     isMergeQueueEnabled: true,
     queueEvents: [],
     moreQueueEvents: false,
+    files: [{ filename: 'package.json' }],
     ...overrides,
   }
 }
+
+const ACTION_MANIFESTS = [{ filename: '.github/workflows/build.yaml' }, { filename: '.github/actions/setup/action.yml' }]
+const actionCommitUpdate = (files) => ({
+  head: { ...dependabotPr().head, ref: 'dependabot/github_actions/actions/checkout-6.0.0' },
+  message: dependabotMessage({ name: 'nais/deploy/actions/deploy', version: ACTION_SHA }),
+  files,
+})
 
 const added = { __typename: 'AddedToMergeQueueEvent' }
 const removed = { __typename: 'RemovedFromMergeQueueEvent' }
@@ -422,6 +430,7 @@ function fakeGitHub({
         }),
         get: async ({ pull_number }) => ({ data: pr(pull_number) }),
         listCommits: async ({ pull_number }) => ({ data: pr(pull_number).commits }),
+        listFiles: async ({ pull_number }) => ({ data: pr(pull_number).files }),
         listReviews: async ({ pull_number }) => ({ data: [...pr(pull_number).reviews] }),
         createReview: async ({ pull_number, event, commit_id }) => {
           writes.approvals.push({ by: login, number: pull_number, event, commit_id })
@@ -532,11 +541,19 @@ describe('findMergeCandidates', () => {
     })
   }
 
-  it('selects a GitHub Actions update to a new commit, which has no update type', async () => {
-    const message = dependabotMessage({ name: 'nais/deploy/actions/deploy', version: ACTION_SHA })
-    const { candidates } = await find([dependabotPr({ head: actionsBranch, message })])
-    assert.deepEqual(candidates, [{ number: 1, headSha: HEAD }])
-  })
+  // Such an update has no update type, and a repository can rename Dependabot branches.
+  const actionCommitFiles = [
+    ['changes only workflows and action manifests', ACTION_MANIFESTS, true],
+    ['also changes another file', [...ACTION_MANIFESTS, { filename: 'package.json' }], false],
+    ['renames another file to a workflow', [{ filename: '.github/workflows/build.yaml', previous_filename: 'build.sh' }], false],
+    ['changes more files than GitHub lists', Array(3000).fill(ACTION_MANIFESTS[0]), false],
+  ]
+  for (const [name, files, expected] of actionCommitFiles) {
+    it(`${expected ? 'selects' : 'does not select'} a GitHub Actions commit update that ${name}`, async () => {
+      const { candidates } = await find([dependabotPr(actionCommitUpdate(files))])
+      assert.deepEqual(candidates, expected ? [{ number: 1, headSha: HEAD }] : [])
+    })
+  }
 
   it('does not select a PR on a scheduled run outside the merge window', async () => {
     const { candidates } = await find([dependabotPr()], { now: SATURDAY })
@@ -874,12 +891,9 @@ describe('requestCopilotReviews', () => {
       true,
     ],
     ['a patch update', dependabotPr(), false],
+    ['a GitHub Actions commit update that also changes another file', dependabotPr(actionCommitUpdate([{ filename: 'go.mod' }])), true],
     ['a patch update with a maintainer commit on top', withFollowUp(), false],
-    [
-      'a GitHub Actions update to a new commit',
-      dependabotPr({ head: actionsBranch, message: dependabotMessage({ name: 'nais/deploy/actions/deploy', version: ACTION_SHA }) }),
-      false,
-    ],
+    ['a GitHub Actions update to a new commit', dependabotPr(actionCommitUpdate(ACTION_MANIFESTS)), false],
     ['a major update that Copilot reviewed at its head', dependabotPr({ updateType: MAJOR, reviews: [copilotReview(HEAD)] }), false],
     ['a major update that Copilot reviewed before a rebase', dependabotPr({ updateType: MAJOR, ...reviewedBefore('1.0.1') }), false],
     ['a major update with a pending Copilot request', dependabotPr({ updateType: MAJOR, requested_reviewers: [{ login: 'Copilot' }] }), false],

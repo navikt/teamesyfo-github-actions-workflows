@@ -43,14 +43,14 @@ The same rule decides which updates the `automerge` job merges and which updates
 | Update | Automerged? | Notes |
 | --- | --- | --- |
 | Patch or minor update, in every ecosystem | ✅ Yes, through the merge queue | Every update in a grouped PR must be automergeable |
-| GitHub action pinned to a commit that moves to a new commit | ✅ Yes, through the merge queue | Dependabot gives no update type for such an update |
+| GitHub action pinned to a commit that moves to a new commit | ✅ Yes, through the merge queue | Dependabot gives no update type for such an update. The pull request may change only workflows and action manifests |
 | Major update, also of GitHub Actions | ❌ No | Copilot review, then a human decides |
 | Update of `navikt/teamesyfo-github-actions-workflows` | ❌ No | Copilot review, then a human decides. The pin decides which code runs with the App key |
 | Update without valid Dependabot metadata in the commit | ❌ No | Copilot review, then a human decides |
 
 The update types come from the metadata block that Dependabot adds to its commit message. Every entry in the block must have a name and a version that are not empty or `null`, and no field may occur twice in an entry. Otherwise the update is left for a human. A major update of a GitHub action can change its inputs, outputs or permissions, so the policy treats it as any other major update.
 
-When a workflow pins an action to a commit without a version comment, Dependabot moves the pin to a newer commit and gives no update type. The policy automerges such an update only in the `github_actions` ecosystem and only when the new version is a full commit SHA. The change between the two commits can be of any size, so use a [cooldown](https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference#cooldown-) in `dependabot.yml`. A missing update type in any other ecosystem leaves the update for a human.
+When a workflow pins an action to a commit without a version comment, Dependabot moves the pin to a newer commit and gives no update type. The policy automerges such an update only in the `github_actions` ecosystem and only when the new version is a full commit SHA. The workflow reads the ecosystem from the branch name `dependabot/<ecosystem>/...`. A repository can change the branch name in `dependabot.yml`, so the workflow accepts `github_actions` only when every file that the pull request changes is a workflow in `.github/workflows/` or a file named `action.yml` or `action.yaml`. Otherwise the update is left for a human. [Dependabot branch names](https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference#pull-request-branch-name) The change between the two commits can be of any size, so use a [cooldown](https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference#cooldown-) in `dependabot.yml`. A missing update type in any other ecosystem leaves the update for a human.
 
 ## When the workflow approves and merges
 
@@ -83,7 +83,7 @@ If the workflow cannot add the pull request to the queue after approval, it trie
 
 The `review` job runs on the same triggers as the `automerge` job. It uses only `GITHUB_TOKEN` with `contents: read` and `pull-requests: write`. It needs neither the environment nor the App key, and it never approves.
 
-The job checks every open Dependabot pull request that targets the default branch and is not a draft. It reads the update types from the latest commit by Dependabot in the pull request, and applies the [policy](#policy). A commit that a person pushes on top therefore does not change the result. When the policy does not allow automerge, the job requests a review from Copilot of the head commit. It does not request a review when:
+The job checks every open Dependabot pull request that targets the default branch and is not a draft. It reads the update types from the latest commit by Dependabot in the pull request, and applies the [policy](#policy). A commit that a person pushes on top therefore does not change the result, with one exception: the files of the whole pull request confirm a GitHub Actions update, so a commit on top that changes other files sends a GitHub Actions commit update to review. When the policy does not allow automerge, the job requests a review from Copilot of the head commit. It does not request a review when:
 
 - the policy allows automerge, also when the `automerge` job cannot merge the pull request for another reason, for example because a person has pushed a commit;
 - a review request to Copilot is already pending;
