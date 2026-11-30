@@ -1,5 +1,5 @@
 ---
-applyTo: "**/package.json,**/package-lock.json,**/pnpm-lock.yaml,**/pnpm-workspace.yaml,**/yarn.lock,**/*.gradle.kts,**/*.gradle,**/libs.versions.toml,**/gradle-wrapper.properties,**/pom.xml,**/Dockerfile*,.github/workflows/*.yml,.github/workflows/*.yaml"
+applyTo: "**/package.json,**/package-lock.json,**/pnpm-lock.yaml,**/pnpm-workspace.yaml,**/yarn.lock,**/*.gradle.kts,**/*.gradle,**/libs.versions.toml,**/gradle-wrapper.properties,**/pom.xml,**/Dockerfile*,.github/workflows/*.yml,.github/workflows/*.yaml,**/action.yml,**/action.yaml"
 excludeAgent: "cloud-agent"
 ---
 
@@ -88,7 +88,9 @@ Work in this order, so that the most important evidence comes first:
   upstream notes or determine the impact.
 
 Always post this summary as one review comment on the changed version line,
-also when you post findings as separate comments. Use this structure:
+also when you post findings as separate comments. If you cannot comment on that
+line, for example because the file is excluded from your review, post the
+summary in the review body. Use this structure:
 
 ```markdown
 **<dependency> <old version> → <new version>** (<module or workspace>)
