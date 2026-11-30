@@ -87,15 +87,16 @@ The job checks every open Dependabot pull request that targets the default branc
 
 - the policy allows automerge, also when the `automerge` job cannot merge the pull request for another reason, for example because a person has pushed a commit;
 - a review request to Copilot is already pending;
-- Copilot has already reviewed the head commit.
+- Copilot has already reviewed the head commit;
+- the head commit is by Dependabot, and Copilot has already reviewed an earlier commit by Dependabot with the same dependencies and versions, for example before `@dependabot rebase`.
 
 The job ignores the merge window, because a review request changes no code. If a request fails, the job logs a warning, continues with the next pull request and fails at the end. This happens on every run until the cause is fixed, for example when Copilot code review is not available in the repository.
 
-Copilot code review takes no instructions with the request. To tell Copilot how to review dependency updates, copy [`docs/templates/dependency-updates.instructions.md`](templates/dependency-updates.instructions.md) to `.github/instructions/dependency-updates.instructions.md` in the repository. The instructions ask Copilot to read the release notes and migration guides of the new versions, to find the affected code in the repository, and to comment only. Copilot reads the instructions from the head branch of the pull request, not from the default branch. Open Dependabot pull requests therefore get new or changed instructions only after Dependabot rebases them. [Path-specific instructions](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/add-custom-instructions/add-repository-instructions)
+Copilot code review takes no instructions with the request. To tell Copilot how to review dependency updates, copy [`docs/templates/dependency-updates.instructions.md`](templates/dependency-updates.instructions.md) to `.github/instructions/dependency-updates.instructions.md` in the repository. The instructions ask Copilot to read the release notes and migration guides of the new versions, to find the affected code in the repository, and to comment only. Copilot reads the instructions from the head branch of the pull request, not from the default branch. An open Dependabot pull request therefore gets new or changed instructions only after Dependabot rebases it, and the job does not request a new review of an update that Copilot has already reviewed. To review such an update with the new instructions, request the review manually after the rebase. [Path-specific instructions](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/add-custom-instructions/add-repository-instructions)
 
 Known limitations:
 
-- Copilot reviews each new head commit again, for example after `@dependabot rebase` or after a person pushes a fix.
+- Copilot reviews each update once. A rebase by Dependabot gives no new review, so Copilot does not see changes on the default branch that come after its review. Copilot reviews again when Dependabot moves the update to another version, or when a person pushes a commit on top. If GitHub no longer has the reviewed commit, the next run requests a new review.
 - If a person removes the review request before Copilot has reviewed the head commit, the next run requests the review again.
 - If Copilot finishes without a review, the next run requests the review again.
 
@@ -217,7 +218,7 @@ Use a test repository with the App installed, the environment from steps 2–3 i
 
 1. Run the caller. Confirm that the `review` job logs `requested a Copilot review of commit <sha>` for both pull requests, and that Copilot posts a review with the state *Commented* on each head commit. Confirm that the reviews do not satisfy a required review. If the repository has the review instructions, confirm that the review of the second pull request names the breaking change and the affected code.
 2. Run the caller again. Confirm that the log shows `no Copilot review requested` for both pull requests, and that no new request appears.
-3. Comment `@dependabot rebase` on one of the pull requests. When the new head commit is there, run the caller and confirm a new Copilot review of that commit.
+3. Comment `@dependabot rebase` on one of the pull requests. When the new head commit is there, run the caller. Confirm that the log shows `no Copilot review requested: Copilot has reviewed the same update in commit <sha>`, and that no new request appears.
 4. Check in the organization's Copilot usage which account the reviews were billed to.
 
 ## Security model and remaining risks

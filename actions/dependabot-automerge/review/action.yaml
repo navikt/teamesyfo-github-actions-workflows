@@ -1,7 +1,7 @@
 name: "Dependabot Copilot review"
 description: >-
   Requests a Copilot code review of each Dependabot pull request that the
-  automerge policy leaves for a human, once per head commit. Uses only the job
+  automerge policy leaves for a human, once per update. Uses only the job
   token. Never checks out or runs code from a pull request.
   See docs/dependabot-automerge.md.
 

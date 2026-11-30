@@ -397,6 +397,12 @@ function fakeGitHub({
           return { data: pull.activities.slice(0, params.per_page) }
         },
         getCombinedStatusForRef: async ({ ref }) => ({ data: byHead(ref).combinedStatus }),
+        // pastCommits holds commits that a force push has removed from the PR.
+        getCommit: async ({ ref }) => {
+          const commit = pulls.flatMap((p) => [...p.commits, ...(p.pastCommits ?? [])]).find((c) => c.sha === ref)
+          if (!commit) throw Object.assign(new Error(`No commit found for SHA: ${ref}`), { status: 422 })
+          return { data: commit }
+        },
       },
       checks: {
         listForRef: async ({ ref }) => ({
@@ -835,6 +841,12 @@ describe('requestCopilotReviews', () => {
     const followUp = { sha: FOLLOW_UP, author: { login: 'maintainer' }, commit: { message: 'Fix the build' } }
     return { ...pull, head: { ...pull.head, sha: FOLLOW_UP }, commits: [...pull.commits, followUp] }
   }
+  // Copilot reviewed an earlier head commit by Dependabot, before a force push.
+  const reviewedBefore = (version) => {
+    const message = dependabotMessage({ name: 'left-pad', version, updateType: MAJOR })
+    const past = { sha: OLDER, author: { login: 'dependabot[bot]' }, commit: { message } }
+    return { reviews: [copilotReview(OLDER)], pastCommits: [past] }
+  }
   const actionsBranch = { ...dependabotPr().head, ref: 'dependabot/github_actions/actions/checkout-6.0.0' }
   const release = { ref: 'release', repo: { full_name: 'navikt/app', default_branch: 'main' } }
 
@@ -849,8 +861,18 @@ describe('requestCopilotReviews', () => {
     ['a major update', dependabotPr({ updateType: MAJOR }), true],
     ['a major GitHub Actions update', dependabotPr({ updateType: MAJOR, head: actionsBranch }), true],
     ['an update without Dependabot metadata', dependabotPr({ message: 'Bump left-pad from 1.0.0 to 2.0.0' }), true],
-    ['a major update that Copilot reviewed at an older commit', dependabotPr({ updateType: MAJOR, reviews: [copilotReview(OLDER)] }), true],
+    ['a major update that Copilot reviewed at an older version', dependabotPr({ updateType: MAJOR, ...reviewedBefore('1.0.0') }), true],
+    [
+      'a major update that Copilot reviewed at a commit that no longer exists',
+      dependabotPr({ updateType: MAJOR, reviews: [copilotReview(OLDER)] }),
+      true,
+    ],
     ['a major update with a maintainer commit on top', withFollowUp({ updateType: MAJOR }), true],
+    [
+      'a maintainer commit on top of a major update that Copilot reviewed',
+      withFollowUp({ updateType: MAJOR, reviews: [copilotReview(HEAD)] }),
+      true,
+    ],
     ['a patch update', dependabotPr(), false],
     ['a patch update with a maintainer commit on top', withFollowUp(), false],
     [
@@ -859,6 +881,7 @@ describe('requestCopilotReviews', () => {
       false,
     ],
     ['a major update that Copilot reviewed at its head', dependabotPr({ updateType: MAJOR, reviews: [copilotReview(HEAD)] }), false],
+    ['a major update that Copilot reviewed before a rebase', dependabotPr({ updateType: MAJOR, ...reviewedBefore('1.0.1') }), false],
     ['a major update with a pending Copilot request', dependabotPr({ updateType: MAJOR, requested_reviewers: [{ login: 'Copilot' }] }), false],
     ['a draft', dependabotPr({ updateType: MAJOR, draft: true }), false],
     ['a PR on another base', dependabotPr({ updateType: MAJOR, base: release }), false],

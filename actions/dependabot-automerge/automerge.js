@@ -554,8 +554,8 @@ const COPILOT_REVIEWER = 'copilot-pull-request-reviewer[bot]'
 const COPILOT_LOGINS = new Set(['Copilot', COPILOT_REVIEWER])
 
 // Runs with GITHUB_TOKEN. Asks Copilot to review each update that the policy
-// leaves for a human, once per head commit. Copilot only comments; a human
-// decides whether to approve and merge.
+// leaves for a human, once per update. A commit that a person pushes on top gets
+// a new review. Copilot only comments; a human decides whether to approve and merge.
 async function requestCopilotReviews({ github, context, core }) {
   const { owner, repo } = context.repo
   const pulls = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 })
@@ -591,10 +591,40 @@ async function reasonToSkipCopilotReview({ api, pull }) {
   const policy = classifyUpdate(update && parseUpdatedDependencies(update.commit.message), dependabotEcosystem(pull))
   if (policy.automerge) return policy.reason
   const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number, per_page: 100 })
-  if (reviews.some((review) => COPILOT_LOGINS.has(review.user?.login) && review.commit_id === pull.head.sha)) {
-    return `Copilot has reviewed commit ${pull.head.sha}`
+  const reviewed = reviews
+    .filter((review) => COPILOT_LOGINS.has(review.user?.login) && review.commit_id)
+    .map((review) => review.commit_id)
+  if (reviewed.includes(pull.head.sha)) return `Copilot has reviewed commit ${pull.head.sha}`
+  if (update?.sha !== pull.head.sha) return null
+  const earlier = await findReviewOfSameUpdate({ api, reviewed, update })
+  return earlier && `Copilot has reviewed the same update in commit ${earlier}`
+}
+
+// A rebase by Dependabot moves the same update to a new commit. Copilot has
+// then already reviewed the update, and a new review would cost the same again.
+async function findReviewOfSameUpdate({ api, reviewed, update }) {
+  const key = updateKey(parseUpdatedDependencies(update.commit.message))
+  if (!key) return null
+  for (const sha of [...new Set(reviewed)].reverse()) {
+    const commit = await getCommitIfExists(api, sha)
+    if (commit?.author?.login !== DEPENDABOT_LOGIN) continue
+    if (updateKey(parseUpdatedDependencies(commit.commit.message)) === key) return sha
   }
   return null
+}
+
+function updateKey(dependencies) {
+  return dependencies?.map(({ name, version }) => `${name}@${version}`).sort().join('\n') ?? null
+}
+
+// GitHub answers 422 for a commit it no longer has, for example after cleanup.
+async function getCommitIfExists({ github, owner, repo }, ref) {
+  try {
+    return (await github.rest.repos.getCommit({ owner, repo, ref })).data
+  } catch (error) {
+    if (error.status === 404 || error.status === 422) return null
+    throw error
+  }
 }
 
 module.exports = {
