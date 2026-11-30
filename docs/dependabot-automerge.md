@@ -169,13 +169,28 @@ Both versions use the same App, and every private key of the App can create toke
 1. **Run the pilot.** Run the [pilot](#verify-the-pilot) in a test repository with the existing key. Do not migrate other repositories before the pilot passes.
 2. **Migrate each repository.** In each repository:
    1. Do steps 2, 3 and 5–10 in the [quick start](#quick-start). Skip step 4, and keep the repository secret `AUTOMERGE_APP_PRIVATE_KEY` with the existing key.
-   2. Delete the Dependabot secret `AUTOMERGE_APP_PRIVATE_KEY`. Without it, v1 stops before it approves anything. v2 runs on a schedule or by hand, and then GitHub gives it the repository secret, not the Dependabot secret.
-   3. On open Dependabot pull requests, turn off the auto-merge that v1 enabled, and dismiss the approvals from `github-actions[bot]`. Do this before you add the v2 caller. v2 dismisses only approvals from the App, so an old approval from v1 still counts as the required review, also for a later commit. Run this from a clone of the repository, as a user who can dismiss reviews:
+   2. Delete the Dependabot secret `AUTOMERGE_APP_PRIVATE_KEY`. Without it, new v1 runs stop before they approve anything. v2 runs on a schedule or by hand, and then GitHub gives it the repository secret, not the Dependabot secret.
+   3. Wait until no run of the v1 caller is queued or in progress, because a run that started before you deleted the secret can still approve and enable auto-merge. This command must print `0`:
 
       ```bash
+      gh run list --workflow <v1 caller file> --limit 100 --json status --jq '[.[] | select(.status != "completed")] | length'
+      ```
+
+   4. On open Dependabot pull requests, turn off the auto-merge that v1 enabled, and dismiss the approvals from `github-actions[bot]`. Do this before you add the v2 caller. v2 dismisses only approvals from the App, so an old approval from v1 still counts as the required review, also for a later commit. The script skips and reports a pull request that v1 has already added to the merge queue. Run it from a clone of the repository, as a user who can dismiss reviews:
+
+      ```bash
+      queued=0
       for number in $(gh pr list --author app/dependabot --state open --limit 200 --json number --jq '.[].number'); do
         if [ "$(gh pr view "$number" --json autoMergeRequest --jq '.autoMergeRequest != null')" = true ]; then
           gh pr merge --disable-auto "$number"
+        fi
+        if [ "$(gh api graphql -F owner='{owner}' -F repo='{repo}' -F number="$number" \
+          -f query='query($owner: String!, $repo: String!, $number: Int!) {
+            repository(owner: $owner, name: $repo) { pullRequest(number: $number) { isInMergeQueue } } }' \
+          --jq '.data.repository.pullRequest.isInMergeQueue')" = true ]; then
+          echo "#$number is in the merge queue"
+          queued=$((queued + 1))
+          continue
         fi
         for id in $(gh api --paginate "repos/{owner}/{repo}/pulls/$number/reviews" \
           --jq '.[] | select(.user.login == "github-actions[bot]" and .state == "APPROVED") | .id'); do
@@ -183,25 +198,38 @@ Both versions use the same App, and every private key of the App can create toke
             -f message="Replaced by Dependabot automerge v2." -f event=DISMISS
         done
       done
+      echo "$queued pull request(s) in the merge queue"
       ```
 
-   4. Replace the caller workflow with the [v2 caller](#caller-workflow). Remove the `pull_request` trigger.
-   5. Start the workflow manually on the default branch once, and read the job log.
-3. **Rotate the key.** When no repository uses v1, the App owner creates a new private key for the App in the GitHub App settings. Then, for each repository, store the new key as the environment secret and delete the repository secret. The script skips a repository whose environment is missing or open to every branch. Run it as a user who can manage secrets in the repositories:
+      v1 has already approved a pull request that is in the merge queue. Let the queue merge it, or remove it from the queue on the pull request page. Then run the script again, until it reports `0 pull request(s) in the merge queue`. v2 does not add a commit to the queue again after the queue has removed it, so comment `@dependabot rebase` on a pull request that you removed.
+   5. Replace the caller workflow with the [v2 caller](#caller-workflow). Remove the `pull_request` trigger.
+   6. Start the workflow manually on the default branch once, and read the job log.
+3. **Rotate the key.** When no repository uses v1, the App owner creates a new private key for the App in the GitHub App settings. Then, for each repository, store the new key as the environment secret and delete the repository secret. The script stores the key only when the environment allows nothing but the default branch: **Selected branches and tags** with a single branch rule that is exactly the name of the default branch. Run it as a user who can manage secrets in the repositories:
 
    ```bash
    key_file=<path to the new key>.pem
+   failed=
    for repo in navikt/<repository> navikt/<another repository>; do
-     if [ "$(gh api "repos/$repo/environments/dependabot-automerge" --jq '.deployment_branch_policy.custom_branch_policies')" != true ]; then
-       echo "$repo: skipped, check the environment"
+     environment="repos/$repo/environments/dependabot-automerge"
+     branch=$(gh api "repos/$repo" --jq .default_branch) &&
+       rules=$(gh api "$environment" --jq '.deployment_branch_policy | "\(.protected_branches) \(.custom_branch_policies)"') &&
+       policies=$(gh api "$environment/deployment-branch-policies" --jq '[.branch_policies[] | "\(.type):\(.name)"] | join(",")') ||
+       { failed="$failed $repo"; continue; }
+     if [ "$rules" != "false true" ] || [ "$policies" != "branch:$branch" ]; then
+       echo "$repo: the environment must allow only the branch $branch"
+       failed="$failed $repo"
        continue
      fi
      gh secret set AUTOMERGE_APP_PRIVATE_KEY --repo "$repo" --env dependabot-automerge < "$key_file" &&
-       gh secret delete AUTOMERGE_APP_PRIVATE_KEY --repo "$repo"
+       gh secret delete AUTOMERGE_APP_PRIVATE_KEY --repo "$repo" ||
+       failed="$failed $repo"
    done
+   [ -z "$failed" ] && echo "All repositories updated" || echo "Failed:$failed"
    ```
 
-   Start the workflow by hand in one repository, and confirm that the job log shows no key error. Then the App owner revokes every other key of the App, and deletes the local copy of the new key. Check that no Dependabot, repository or organization secret still contains an old key. Tokens that an old key has already created stay valid for up to one hour. [Installation access tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) Then `dependabot-automerge.yaml` (v1) can be deleted.
+   Fix each repository that failed, and run the script again for those repositories only. Continue when every repository is updated.
+
+   Then confirm that the new key works. Wait for a run that has a pull request ready to merge, or start the workflow by hand when one is ready. The job log must show `requesting merge queue entry for commit <sha> as teamesyfo-automerge[bot]`. A run without a ready pull request does not create an App token, so it does not test the key. Then the App owner revokes every other key of the App, and deletes the local copy of the new key. Check that no Dependabot, repository or organization secret still contains an old key. Tokens that an old key has already created stay valid for up to one hour. [Installation access tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) [Deployment branch policies](https://docs.github.com/en/rest/deployments/branch-policies#list-deployment-branch-policies) Then `dependabot-automerge.yaml` (v1) can be deleted.
 
 ## Verify the pilot
 
