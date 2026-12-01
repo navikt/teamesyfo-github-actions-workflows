@@ -131,6 +131,16 @@ jobs:
 ```
 
 - Pin the workflow to a full commit SHA. The workflow uses the App key, so a change on `main` in this repository should not reach your repository before you update the pin. Dependabot can propose a new pin, but v2 never automerges it.
+- If `dependabot.yml` groups GitHub Actions updates, exclude this repository from the group. Otherwise the new pin lands in the same pull request as other action updates, and v2 automerges none of them:
+
+  ```yaml
+  groups:
+    actions:
+      patterns:
+        - "*"
+      exclude-patterns:
+        - "navikt/teamesyfo-github-actions-workflows*"
+  ```
 - The caller runs both jobs. The permissions above cover both.
 - Add the caller only after you have created and tested the environment (steps 2–3 in the [quick start](#quick-start)). If the environment does not exist when the workflow runs, GitHub creates it without protection rules.
 - The caller must pass the secret by name. Until the [key rotation](#migrate-from-v1), the workflow gets the existing key from the repository secret. After the rotation, the secret exists only in the environment, and the environment secret takes precedence over the secret that the caller passes.
