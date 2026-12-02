@@ -1,10 +1,10 @@
 # Dependabot automerge
 
-This document explains how to use `dependabot-automerge-v2.yaml` from `navikt/teamesyfo-github-actions-workflows`, what the consumer repository must configure, and how to migrate from `dependabot-automerge.yaml` (v1).
+This document explains how to use `dependabot-automerge-v2.yaml` from `navikt/teamesyfo-github-actions-workflows`, what the consumer repository must configure, and how to migrate from v1.
 
 The workflow has two jobs. The `automerge` job approves patch and minor updates and adds them to the merge queue. The `review` job asks Copilot to review the other updates, such as major updates, so that a human can decide faster.
 
-v1 is deprecated. Both versions use the same GitHub App. After the v2 pilot, repositories migrate one at a time with the existing key. When the last repository has migrated, the App owner replaces the key with a new key in the environments and revokes the old keys. See [Migrate from v1](#migrate-from-v1).
+v1 is deleted. Both versions use the same GitHub App, and the migrated repositories still use the existing key as a repository secret. The App owner replaces it with a new key in the environments and revokes the old keys. See [Migrate from v1](#migrate-from-v1).
 
 ## Quick start
 
@@ -171,7 +171,7 @@ GitHub Actions updates change files in `.github/workflows/`. The [pilot](#verify
 
 ## Migrate from v1
 
-Migrate one repository at a time. Repositories that have not migrated keep running v1 until they do.
+Migrate one repository at a time. All Team eSyfo repositories have migrated, and `dependabot-automerge.yaml` (v1) is deleted. Only step 3, the key rotation, remains. A caller that still uses v1 fails until it changes to v2 as in step 2.
 
 v2 merges fewer updates than v1. v1 automerges every GitHub Actions update, also major updates, and merges without a merge queue. v2 merges only patch and minor updates and actions that move to a new commit, only through a merge queue, and asks Copilot to review the rest.
 
@@ -240,7 +240,7 @@ Both versions use the same App, and every private key of the App can create toke
 
    Fix each repository that failed, and run the script again for those repositories only. Continue when every repository is updated.
 
-   Then confirm that the new key works. Wait for a run that has a pull request ready to merge, or start the workflow by hand when one is ready. The job log must show `requesting merge queue entry for commit <sha> as teamesyfo-automerge[bot]`. A run without a ready pull request does not create an App token, so it does not test the key. Then the App owner revokes every other key of the App, and deletes the local copy of the new key. Check that no Dependabot, repository or organization secret still contains an old key. Tokens that an old key has already created stay valid for up to one hour. [Installation access tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) [Deployment branch policies](https://docs.github.com/en/rest/deployments/branch-policies#list-deployment-branch-policies) Then `dependabot-automerge.yaml` (v1) can be deleted.
+   Then confirm that the new key works. Wait for a run that has a pull request ready to merge, or start the workflow by hand when one is ready. The job log must show `requesting merge queue entry for commit <sha> as teamesyfo-automerge[bot]`. A run without a ready pull request does not create an App token, so it does not test the key. Then the App owner revokes every other key of the App, and deletes the local copy of the new key. Check that no Dependabot, repository or organization secret still contains an old key. Tokens that an old key has already created stay valid for up to one hour. [Installation access tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) [Deployment branch policies](https://docs.github.com/en/rest/deployments/branch-policies#list-deployment-branch-policies)
 
 ## Verify the pilot
 
@@ -312,7 +312,3 @@ The job log records each evaluated pull request and its outcome, including `PR #
 | `not merged: ...` | Check that the App has access to the repository and that the default branch has a merge queue, and see [Merge queue](#merge-queue). A failed lookup of the required checks also gives this message. The next run tries again. |
 | `could not request a Copilot review: ...` or `Could not request a Copilot review on 1 pull request(s).` | Check that Copilot code review is available in the repository. The next run tries again. |
 | `Skipped an invalid candidate: ...` | This is an error in the workflow. Tell Team eSyfo. |
-
-## v1 (deprecated)
-
-`dependabot-automerge.yaml` runs on `pull_request`, receives the App key as the secret `APP_PRIVATE_KEY` (callers pass their Dependabot secret `AUTOMERGE_APP_PRIVATE_KEY`), approves eligible pull requests and enables auto-merge with `gh pr merge --auto --squash`. Follow [Migrate from v1](#migrate-from-v1) to retire v1.

@@ -11,7 +11,6 @@ Dette repoet samler reusable workflows og composite actions for Team eSyfo sine 
 | `.github/workflows/dependabot-automerge-v2.yaml` | Godkjenner patch- og minor-oppdateringer fra Dependabot og actions som flyttes til en ny commit, etter tidsplan, og legger dem i merge queue. Ber Copilot om review av resten, for eksempel major-oppdateringer. Nøkkelen til GitHub-appen ligger i et miljø som bare default-branchen får bruke. | [docs/dependabot-automerge.md](docs/dependabot-automerge.md) |
 | `.github/workflows/next-app.yaml`             | **Legacy!** Next.js-workflow med `npm`, `actions/npm-cached` og `actions/next-to-docker`. **New apps shall not use npm!**     | [docs/next-app.md](docs/next-app.md)                         |
 | `.github/workflows/boot-jar-app.yaml`         | **Legacy!** JVM-workflow for `bootJar`-baserte apper i GCP.                                                                   | [docs/jvm-app.md](docs/jvm-app.md)                           |
-| `.github/workflows/dependabot-automerge.yaml` | **Utgått!** Første versjon av Dependabot-automerge. Bytt til `dependabot-automerge-v2.yaml`.                                 | [Migrering fra v1](docs/dependabot-automerge.md#migrate-from-v1) |
 
 ## Composite actions
 

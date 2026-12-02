@@ -7,7 +7,7 @@ name: Dependabot automerge (v2)
 #   - review: asks Copilot to review every other update, such as a major
 #     update, so a human can decide faster. Copilot only comments.
 # See docs/dependabot-automerge.md for the policy, the setup and the migration
-# from dependabot-automerge.yaml (v1).
+# from v1.
 #
 # Prerequisites in the calling repository:
 #   - An environment named "dependabot-automerge" that only the default
