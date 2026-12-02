@@ -703,11 +703,14 @@ async function assessCopilotFixCandidate({ api, pull, defaultBranch }) {
   if (commits.some((commit) => commit.author?.login !== DEPENDABOT_LOGIN)) {
     return { reason: 'har commits fra andre enn Dependabot' }
   }
+  // The PR and its commits are two reads. A rebase between them would let the
+  // checks and reviews below judge a head commit that nobody has checked.
+  const head = commits.find((commit) => commit.sha === pull.head.sha)
+  if (!head) return { reason: `head-commiten ${pull.head.sha} er ikke blant commitene, PR-en endret seg under valget` }
   const checkRuns = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: pull.head.sha, per_page: 100 })
   if (checkRuns.some((run) => RED_CI_CONCLUSIONS.has(run.conclusion))) {
     return { trigger: 'CI feilet på head-commiten' }
   }
-  const head = commits.find((commit) => commit.sha === pull.head.sha)
   const reviewIds = await findCopilotReviewsOfUpdate({ api, pull, head })
   if (reviewIds.length === 0) return { reason: 'har ingen Copilot-konklusjon for denne oppdateringen, og CI er ikke rød' }
   const reviewId = Math.max(...reviewIds)
@@ -742,7 +745,7 @@ async function findCopilotReviewsOfUpdate({ api, pull, head }) {
   const reviews = (await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number, per_page: 100 })).filter(
     (review) => COPILOT_LOGINS.has(review.user?.login) && review.commit_id && review.state !== 'PENDING',
   )
-  const key = head && updateKey(parseUpdatedDependencies(head.commit.message))
+  const key = updateKey(parseUpdatedDependencies(head.commit.message))
   const sameUpdate = new Map([[pull.head.sha, true]])
   const ids = []
   for (const review of reviews) {

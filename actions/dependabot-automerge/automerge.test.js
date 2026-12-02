@@ -1067,6 +1067,17 @@ describe('selectCopilotFixCandidate', () => {
     })
   }
 
+  // Dependabot rebases between the two reads: the PR shows a new head, and the
+  // commit list still shows the old commit.
+  it('skips a PR whose head is not in the commit list', async () => {
+    const moved = 'd'.repeat(40)
+    const pull = major({ ...red, reviews: [review({ commitId: moved, comments: [needed] })] })
+    const { core, writes } = await select([{ ...pull, head: { ...pull.head, sha: moved } }])
+    assert.deepEqual(core.outputs, {})
+    assert.deepEqual(writes.dispatches, [])
+    assert.match(core.logs.join('\n'), /PR #1 hoppes over: head-commiten .* er ikke blant commitene/)
+  })
+
   it('stops when GitHub fails to return an earlier commit', async () => {
     const outage = Object.assign(new Error('Server Error'), { status: 500, sha: OLDER })
     const pull = major({ reviews: [review({ commitId: OLDER, comments: [needed] })], pastCommits: [outage] })
