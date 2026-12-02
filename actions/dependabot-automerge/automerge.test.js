@@ -344,7 +344,7 @@ function fakeGitHub({
   const pr = (number) => byNumber.get(number)
   const noChecks = { checkRuns: [], combinedStatus: { state: 'pending', total_count: 0 }, workflowRuns: [] }
   const byHead = (sha) => pulls.find((p) => p.head.sha === sha) ?? noChecks
-  const writes = { approvals: [], dismissals: [], enqueues: [], reviewRequests: [] }
+  const writes = { approvals: [], dismissals: [], enqueues: [], reviewRequests: [], dispatches: [] }
   const activityReads = []
   let reviewId = 100
 
@@ -408,6 +408,7 @@ function fakeGitHub({
         // pastCommits holds commits that a force push has removed from the PR.
         getCommit: async ({ ref }) => {
           const commit = pulls.flatMap((p) => [...p.commits, ...(p.pastCommits ?? [])]).find((c) => c.sha === ref)
+          if (commit instanceof Error) throw commit
           if (!commit) throw Object.assign(new Error(`No commit found for SHA: ${ref}`), { status: 422 })
           return { data: commit }
         },
@@ -419,6 +420,10 @@ function fakeGitHub({
       },
       actions: {
         listWorkflowRunsForRepo: async ({ head_sha }) => ({ data: { workflow_runs: byHead(head_sha).workflowRuns } }),
+        createWorkflowDispatch: async (params) => {
+          writes.dispatches.push({ by: login, ...params })
+          return { data: {} }
+        },
       },
       pulls: {
         // listedAs holds fields that were out of date when the PR was listed.
@@ -432,6 +437,12 @@ function fakeGitHub({
         listCommits: async ({ pull_number }) => ({ data: pr(pull_number).commits }),
         listFiles: async ({ pull_number }) => ({ data: pr(pull_number).files }),
         listReviews: async ({ pull_number }) => ({ data: [...pr(pull_number).reviews] }),
+        getReview: async ({ pull_number, review_id }) => ({
+          data: pr(pull_number).reviews.find((r) => r.id === review_id),
+        }),
+        listCommentsForReview: async ({ pull_number, review_id }) => ({
+          data: pr(pull_number).reviews.find((r) => r.id === review_id).comments ?? [],
+        }),
         createReview: async ({ pull_number, event, commit_id }) => {
           writes.approvals.push({ by: login, number: pull_number, event, commit_id })
           const review = { id: reviewId++, user: { login }, state: 'APPROVED', commit_id }
@@ -919,5 +930,171 @@ describe('requestCopilotReviews', () => {
     assert.deepEqual(writes.reviewRequests, [{ by: ACTIONS, number: 2, reviewers: [COPILOT] }])
     assert.match(core.warnings.join('\n'), /PR #1: .*only be requested from collaborators/)
     assert.equal(core.failures.length, 1)
+  })
+})
+
+describe('readCopilotFixVerdict', () => {
+  const { readCopilotFixVerdict } = require('./automerge')
+  const fence = '```'
+  const cases = [
+    ['the last line of an inline comment', '', ['**A**\n**Copilot-fix:** needed\n'], 'needed'],
+    ['a value in backticks with CRLF and blank lines', '', ['**Copilot-fix:** `none`\r\n\r\n'], 'none'],
+    ['a conclusion followed by more text', '', ['**Copilot-fix:** needed\nMore'], ''],
+    ['a conclusion only inside a code block', '', [`${fence}markdown\n**Copilot-fix:** needed\n${fence}`], ''],
+    ['a conclusion after a closed code block', '', [`${fence}\n**Copilot-fix:** needed\n${fence}\n**Copilot-fix:** none`], 'none'],
+    ['a block that a tilde fence does not close', '', [`${fence}\n~~~\n**Copilot-fix:** needed`], ''],
+    ['a block that a shorter fence does not close', '', [`${fence}\`\n${fence}\n**Copilot-fix:** needed`], ''],
+    ['a block that a fence with an info string does not close', '', [`${fence}\n${fence}md\n**Copilot-fix:** needed`], ''],
+    ['a block that a longer fence closes', '', [`${fence}\nx\n${fence}\`\`\n**Copilot-fix:** needed`], 'needed'],
+    ['a block that a tilde fence closes', '', ['~~~\nx\n~~~\n**Copilot-fix:** none'], 'none'],
+    ['an unclosed code block', '', [`${fence}\n**Copilot-fix:** needed`], ''],
+    ['a review body that ends with the review effort', '<!-- ccr -->\n**Copilot-fix:** needed\n\n<sub>Review effort: Balanced</sub>\n', [], 'needed'],
+    ['a review body without a conclusion', '<!-- ccr -->\n</details>\n\n<sub>Review effort: Balanced</sub>', [], ''],
+    ['different values in the body and a comment', '**Copilot-fix:** none\n<sub>Review effort: High</sub>', ['**Copilot-fix:** needed'], 'conflicting'],
+    ['a conclusion inside a sentence', '', ['See **Copilot-fix:** needed'], ''],
+    ['no text', '', [], ''],
+  ]
+  for (const [name, body, comments, expected] of cases) {
+    it(`reads ${JSON.stringify(expected)} from ${name}`, () => {
+      assert.equal(readCopilotFixVerdict({ body, comments }), expected)
+    })
+  }
+})
+
+describe('selectCopilotFixCandidate', () => {
+  const { selectCopilotFixCandidate } = require('./automerge')
+  const COPILOT = 'copilot-pull-request-reviewer[bot]'
+  const OLDER = 'e'.repeat(40)
+  const needed = '**Summary**\n**Copilot-fix:** needed'
+  const review = ({ id = 7, commitId = HEAD, body = '', comments = [], state = 'COMMENTED' } = {}) => ({
+    id,
+    user: { login: COPILOT },
+    state,
+    commit_id: commitId,
+    body,
+    comments: comments.map((text) => ({ user: { login: 'Copilot' }, body: text })),
+  })
+  const major = (overrides) => dependabotPr({ updateType: MAJOR, ...overrides })
+  const red = { checkRuns: [{ name: 'build', status: 'completed', conclusion: 'failure' }] }
+  const earlierCommit = (version, extra = {}) => ({
+    sha: OLDER,
+    author: { login: 'dependabot[bot]' },
+    commit: { message: dependabotMessage({ name: 'left-pad', version, updateType: MAJOR }) },
+    ...extra,
+  })
+
+  async function select(pulls, { requested = '1', ...options } = {}) {
+    const fake = fakeGitHub({ pulls, ...options })
+    const core = fakeCore()
+    await selectCopilotFixCandidate({
+      github: fake.actions,
+      context: scheduled,
+      core,
+      requested,
+      defaultBranch: 'main',
+      workflowFile: 'dependabot-copilot-fix.lock.yml',
+    })
+    return { writes: fake.writes, core }
+  }
+
+  const qualifying = [
+    ['a review that concludes needed', major({ reviews: [review({ comments: [needed] })] }), 'Copilot-reviewen sier at noe bør rettes', '7'],
+    [
+      'a review body that concludes needed',
+      major({ reviews: [review({ body: `${needed}\n\n<sub>Review effort: Balanced</sub>` })] }),
+      'Copilot-reviewen sier at noe bør rettes',
+      '7',
+    ],
+    ['red CI without a review', major(red), 'CI feilet på head-commiten', ''],
+    [
+      'the same update that Copilot reviewed before a rebase',
+      major({ reviews: [review({ commitId: OLDER, comments: [needed] })], pastCommits: [earlierCommit('1.0.1')] }),
+      'Copilot-reviewen sier at noe bør rettes',
+      '7',
+    ],
+    [
+      'the newest of several reviews',
+      major({ reviews: [review({ comments: ['**Copilot-fix:** none'] }), review({ id: 8, comments: [needed] })] }),
+      'Copilot-reviewen sier at noe bør rettes',
+      '8',
+    ],
+  ]
+  for (const [name, pull, trigger, reviewId] of qualifying) {
+    it(`selects ${name}`, async () => {
+      const { core } = await select([pull])
+      assert.deepEqual(core.outputs, {
+        pr_number: '1',
+        head_ref: pull.head.ref,
+        head_sha: HEAD,
+        trigger,
+        review_id: reviewId,
+      })
+      assert.deepEqual(core.failures, [])
+    })
+  }
+
+  const skipped = [
+    ['a review that concludes none', major({ reviews: [review({ comments: ['**Copilot-fix:** none'] })] })],
+    ['a review without a conclusion', major({ reviews: [review({ comments: ['Looks fine'] })] })],
+    ['a review with a conclusion only in a code block', major({ reviews: [review({ comments: ['```\n**Copilot-fix:** needed\n```'] })] })],
+    ['a pending review', major({ reviews: [review({ comments: [needed], state: 'PENDING' })] })],
+    ['a review by someone else', major({ reviews: [{ ...review({ comments: [needed] }), user: { login: 'someone' } }] })],
+    [
+      'a review of an earlier version',
+      major({ reviews: [review({ commitId: OLDER, comments: [needed] })], pastCommits: [earlierCommit('1.0.0')] }),
+    ],
+    ['a review of a commit that no longer exists', major({ reviews: [review({ commitId: OLDER, comments: [needed] })] })],
+    [
+      'a maintainer commit on top',
+      major({
+        ...red,
+        commits: [...major().commits, { sha: OLDER, author: { login: 'maintainer' }, commit: { message: 'Fix' } }],
+      }),
+    ],
+    ['a PR with the label copilot-fix', major({ ...red, labels: [{ name: 'copilot-fix' }] })],
+    ['a draft', major({ ...red, draft: true })],
+    ['a PR opened by someone else', major({ ...red, user: { login: 'someone' } })],
+    ['a PR from a fork', major({ ...red, head: { ...major().head, repo: { full_name: 'someone/app' } } })],
+    ['a PR on another base', major({ ...red, base: { ...major().base, ref: 'release' } })],
+    ['a closed PR', major({ ...red, state: 'closed' })],
+  ]
+  for (const [name, pull] of skipped) {
+    it(`skips ${name}`, async () => {
+      const { core, writes } = await select([pull])
+      assert.deepEqual(core.outputs, {})
+      assert.deepEqual(writes.dispatches, [])
+      assert.deepEqual(core.failures, [])
+    })
+  }
+
+  it('stops when GitHub fails to return an earlier commit', async () => {
+    const outage = Object.assign(new Error('Server Error'), { status: 500, sha: OLDER })
+    const pull = major({ reviews: [review({ commitId: OLDER, comments: [needed] })], pastCommits: [outage] })
+    await assert.rejects(select([pull]), /Server Error/)
+  })
+
+  it('starts the workflow for the oldest qualifying PR when no PR is given', async () => {
+    const skippedPull = major()
+    const first = { ...major({ ...red, sha: 'b'.repeat(40) }), number: 2 }
+    const second = { ...major({ ...red, sha: 'c'.repeat(40) }), number: 3 }
+    const { core, writes } = await select([skippedPull, first, second], { requested: '' })
+    assert.deepEqual(writes.dispatches, [
+      {
+        by: ACTIONS,
+        owner: 'navikt',
+        repo: 'app',
+        workflow_id: 'dependabot-copilot-fix.lock.yml',
+        ref: 'main',
+        inputs: { 'pr-number': '2' },
+      },
+    ])
+    assert.deepEqual(core.outputs, {})
+  })
+
+  it('rejects a PR number that is not a number', async () => {
+    const { core, writes } = await select([major(red)], { requested: '1; rm' })
+    assert.deepEqual(core.failures, ['pr-number must be a number'])
+    assert.deepEqual(core.outputs, {})
+    assert.deepEqual(writes.dispatches, [])
   })
 })

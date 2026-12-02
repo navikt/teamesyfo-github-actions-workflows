@@ -643,6 +643,169 @@ async function getCommitIfExists({ github, owner, repo }, ref) {
   }
 }
 
+// The workflow copilot-fix uses the head ref in shell commands, so only
+// characters that Dependabot uses in branch names are allowed.
+const DEPENDABOT_BRANCH = /^dependabot\/[A-Za-z0-9._/@+-]+$/
+const COPILOT_FIX_LABEL = 'copilot-fix'
+const RED_CI_CONCLUSIONS = new Set(['failure', 'timed_out', 'startup_failure'])
+
+// Runs before the workflow copilot-fix spends AI credits. With a PR number it
+// checks that PR and sets the outputs that the agent uses. Without one it starts
+// the workflow for the oldest Dependabot PR that qualifies. A PR qualifies when
+// CI is red on its head, or when the newest Copilot review of the same update
+// concludes that something must be fixed.
+async function selectCopilotFixCandidate({ github, context, core, requested, defaultBranch, workflowFile }) {
+  const { owner, repo } = context.repo
+  if (requested && !/^[0-9]+$/.test(requested)) {
+    core.setFailed('pr-number must be a number')
+    return
+  }
+  const numbers = requested
+    ? [Number(requested)]
+    : (await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', sort: 'created', direction: 'asc', per_page: 100 }))
+        .filter((pull) => pull.user?.login === DEPENDABOT_LOGIN)
+        .map((pull) => pull.number)
+  for (const number of numbers) {
+    const api = { github, owner, repo, pull_number: number }
+    const { data: pull } = await github.rest.pulls.get({ owner, repo, pull_number: number })
+    const { reason, trigger, reviewId } = await assessCopilotFixCandidate({ api, pull, defaultBranch })
+    if (reason) {
+      core.info(`PR #${number} hoppes over: ${reason}.`)
+      continue
+    }
+    if (!requested) {
+      core.info(`PR #${number} kvalifiserer (${trigger}). Starter workflowen for den.`)
+      await github.rest.actions.createWorkflowDispatch({
+        owner,
+        repo,
+        workflow_id: workflowFile,
+        ref: defaultBranch,
+        inputs: { 'pr-number': String(number) },
+      })
+      return
+    }
+    core.info(`PR #${number} kvalifiserer på commit ${pull.head.sha} (${trigger}).`)
+    core.setOutput('pr_number', String(number))
+    core.setOutput('head_ref', pull.head.ref)
+    core.setOutput('head_sha', pull.head.sha)
+    core.setOutput('trigger', trigger)
+    core.setOutput('review_id', reviewId ? String(reviewId) : '')
+    return
+  }
+  core.info('Ingen Dependabot-PR kvalifiserer.')
+}
+
+async function assessCopilotFixCandidate({ api, pull, defaultBranch }) {
+  const reason = copilotFixPullRequestProblem(pull, defaultBranch)
+  if (reason) return { reason }
+  const { github, owner, repo, pull_number } = api
+  const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number, per_page: 100 })
+  if (commits.some((commit) => commit.author?.login !== DEPENDABOT_LOGIN)) {
+    return { reason: 'har commits fra andre enn Dependabot' }
+  }
+  const checkRuns = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: pull.head.sha, per_page: 100 })
+  if (checkRuns.some((run) => RED_CI_CONCLUSIONS.has(run.conclusion))) {
+    return { trigger: 'CI feilet på head-commiten' }
+  }
+  const head = commits.find((commit) => commit.sha === pull.head.sha)
+  const reviewIds = await findCopilotReviewsOfUpdate({ api, pull, head })
+  if (reviewIds.length === 0) return { reason: 'har ingen Copilot-konklusjon for denne oppdateringen, og CI er ikke rød' }
+  const reviewId = Math.max(...reviewIds)
+  const verdict = readCopilotFixVerdict(await readCopilotReview({ api, reviewId }))
+  switch (verdict) {
+    case 'needed':
+      return { trigger: 'Copilot-reviewen sier at noe bør rettes', reviewId }
+    case '':
+      return { reason: 'har ingen Copilot-konklusjon for denne oppdateringen, og CI er ikke rød' }
+    case 'conflicting':
+      return { reason: 'Copilot-reviewen har motstridende konklusjoner, og CI er ikke rød' }
+    default:
+      return { reason: `Copilot-reviewen konkluderer med «${verdict}», og CI er ikke rød` }
+  }
+}
+
+function copilotFixPullRequestProblem(pull, defaultBranch) {
+  if (pull.state !== 'open') return 'er ikke åpen'
+  if (pull.user?.login !== DEPENDABOT_LOGIN) return 'er ikke opprettet av Dependabot'
+  if (pull.draft) return 'er et utkast'
+  if (pull.base.ref !== defaultBranch) return 'går ikke mot standardbranchen'
+  if (pull.head.repo?.full_name !== pull.base.repo.full_name) return 'kommer fra en fork'
+  if (!DEPENDABOT_BRANCH.test(pull.head.ref)) return 'har et uventet branchnavn'
+  if (pull.labels?.some((label) => label.name === COPILOT_FIX_LABEL)) return 'har allerede etiketten copilot-fix'
+  return null
+}
+
+// Copilot reviews of the head commit, or of an earlier Dependabot commit with
+// the same update. A rebase by Dependabot moves the same update to a new commit.
+async function findCopilotReviewsOfUpdate({ api, pull, head }) {
+  const { github, owner, repo, pull_number } = api
+  const reviews = (await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number, per_page: 100 })).filter(
+    (review) => COPILOT_LOGINS.has(review.user?.login) && review.commit_id && review.state !== 'PENDING',
+  )
+  const key = head && updateKey(parseUpdatedDependencies(head.commit.message))
+  const sameUpdate = new Map([[pull.head.sha, true]])
+  const ids = []
+  for (const review of reviews) {
+    if (!sameUpdate.has(review.commit_id)) {
+      sameUpdate.set(review.commit_id, Boolean(key) && (await hasUpdate(api, review.commit_id, key)))
+    }
+    if (sameUpdate.get(review.commit_id)) ids.push(review.id)
+  }
+  return ids
+}
+
+async function hasUpdate(api, sha, key) {
+  const commit = await getCommitIfExists(api, sha)
+  return commit?.author?.login === DEPENDABOT_LOGIN && updateKey(parseUpdatedDependencies(commit.commit.message)) === key
+}
+
+async function readCopilotReview({ api: { github, owner, repo, pull_number }, reviewId }) {
+  const { data: review } = await github.rest.pulls.getReview({ owner, repo, pull_number, review_id: reviewId })
+  const comments = await github.paginate(github.rest.pulls.listCommentsForReview, {
+    owner,
+    repo,
+    pull_number,
+    review_id: reviewId,
+    per_page: 100,
+  })
+  return {
+    body: review.body ?? '',
+    comments: comments.filter((comment) => COPILOT_LOGINS.has(comment.user?.login)).map((comment) => comment.body ?? ''),
+  }
+}
+
+const COPILOT_FIX_CONCLUSION = /^\*\*Copilot-fix:\*\*[ \t]*`?(needed|none|unknown)`?[ \t]*$/
+const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/
+// GitHub ends the text of a Copilot review with a line about the review effort.
+const REVIEW_EFFORT = /\n[ \t]*<sub>Review effort:[^<\n]*<\/sub>[ \t\r\n]*$/
+
+// The template in dependency-updates.instructions.md asks Copilot to end its
+// summary with the line **Copilot-fix:** needed, none or unknown. Different
+// values in the review body and the comments give "conflicting".
+function readCopilotFixVerdict({ body, comments }) {
+  const values = new Set([body.replace(REVIEW_EFFORT, ''), ...comments].map(lastConclusion).filter(Boolean))
+  if (values.size === 0) return ''
+  return values.size === 1 ? [...values][0] : 'conflicting'
+}
+
+// Reads the last non-blank line outside code blocks. Like CommonMark, only a
+// fence of the same character and at least the same length closes a block.
+function lastConclusion(text) {
+  let fence = null
+  let last = ''
+  for (const line of text.split('\n').map((value) => value.replace(/\r$/, ''))) {
+    const marker = line.match(FENCE)
+    if (fence) {
+      if (marker && marker[1][0] === fence.char && marker[1].length >= fence.length && /^[ \t]*$/.test(marker[2])) fence = null
+    } else if (marker && (marker[1][0] === '~' || !marker[2].includes('`'))) {
+      fence = { char: marker[1][0], length: marker[1].length }
+    } else if (!/^[ \t]*$/.test(line)) {
+      last = line
+    }
+  }
+  return last.match(COPILOT_FIX_CONCLUSION)?.[1] ?? ''
+}
+
 module.exports = {
   parseUpdatedDependencies,
   classifyUpdate,
@@ -653,4 +816,6 @@ module.exports = {
   findMergeCandidates,
   approveAndMerge,
   requestCopilotReviews,
+  readCopilotFixVerdict,
+  selectCopilotFixCandidate,
 }
