@@ -84,7 +84,7 @@ on:
 
 jobs:
   next-app:
-    uses: navikt/teamesyfo-github-actions-workflows/.github/workflows/next-app-v2.yaml@main
+    uses: navikt/teamesyfo-github-actions-workflows/.github/workflows/next-app-v2.yaml@<full commit SHA> # vX.Y.Z
     secrets: inherit
     with:
       app: my-next-app

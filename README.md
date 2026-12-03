@@ -35,6 +35,10 @@ Dette repoet samler reusable workflows og composite actions for Team eSyfo sine 
 - [docs/dependabot-automerge.md](docs/dependabot-automerge.md) — oppsett for `dependabot-automerge-v2.yaml` og migrering fra v1
 - [docs/dependabot-copilot-fix.md](docs/dependabot-copilot-fix.md) — pilot der Copilot retter Dependabot-PR-er som v2 overlater til et menneske
 
+## Versjoner
+
+Repoet har semver-tags fra `v1.0.0`. Pin workflows og actions til full commit-SHA med versjonen som kommentar: `@<full commit SHA> # vX.Y.Z`. Da foreslår Dependabot nye versjoner. En ny versjon lages med workflowen [Release](.github/workflows/release.yaml); se [docs/dependabot-automerge.md#releases](docs/dependabot-automerge.md#releases).
+
 ## Kontakt
 
 Dette prosjektet vedlikeholdes av [navikt/team-esyfo](CODEOWNERS).
