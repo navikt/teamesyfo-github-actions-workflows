@@ -668,13 +668,13 @@ async function selectCopilotFixCandidate({ github, context, core, requested, def
   for (const number of numbers) {
     const api = { github, owner, repo, pull_number: number }
     const { data: pull } = await github.rest.pulls.get({ owner, repo, pull_number: number })
-    const { reason, trigger, reviewId } = await assessCopilotFixCandidate({ api, pull, defaultBranch })
+    const { reason, trigger, detail, reviewId } = await assessCopilotFixCandidate({ api, pull, defaultBranch })
     if (reason) {
       core.info(`PR #${number} hoppes over: ${reason}.`)
       continue
     }
     if (!requested) {
-      core.info(`PR #${number} kvalifiserer (${trigger}). Starter workflowen for den.`)
+      core.info(`PR #${number} kvalifiserer (${trigger}; ${detail}). Starter workflowen for den.`)
       await github.rest.actions.createWorkflowDispatch({
         owner,
         repo,
@@ -684,7 +684,7 @@ async function selectCopilotFixCandidate({ github, context, core, requested, def
       })
       return
     }
-    core.info(`PR #${number} kvalifiserer på commit ${pull.head.sha} (${trigger}).`)
+    core.info(`PR #${number} kvalifiserer på commit ${pull.head.sha} (${trigger}; ${detail}).`)
     core.setOutput('pr_number', String(number))
     core.setOutput('head_ref', pull.head.ref)
     core.setOutput('head_sha', pull.head.sha)
@@ -708,14 +708,15 @@ async function assessCopilotFixCandidate({ api, pull, defaultBranch }) {
   const head = commits.find((commit) => commit.sha === pull.head.sha)
   if (!head) return { reason: `head-commiten ${pull.head.sha} er ikke blant commitene, PR-en endret seg under valget` }
   const checkRuns = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: pull.head.sha, per_page: 100 })
-  if (checkRuns.some((run) => RED_CI_CONCLUSIONS.has(run.conclusion))) {
-    return { trigger: 'CI feilet på head-commiten' }
-  }
+  const redCi = checkRuns.some((run) => RED_CI_CONCLUSIONS.has(run.conclusion))
   const policy = classifyUpdate(parseUpdatedDependencies(head.commit.message), await dependabotEcosystem(api, pull))
-  if (policy.automerge) return { reason: `automerge v2 merger oppdateringen selv (${policy.reason})` }
+  if (!redCi && policy.automerge) return { reason: `automerge v2 merger oppdateringen selv (${policy.reason})` }
   const reviewIds = await findCopilotReviewsOfUpdate({ api, pull, head })
+  // The trigger goes into the agent's prompt. It is a fixed text, because the
+  // policy reason quotes the commit message, which is upstream data.
   return {
-    trigger: `automerge v2 overlater oppdateringen til et menneske: ${policy.reason}`,
+    trigger: redCi ? 'CI feilet på head-commiten' : 'automerge v2 overlater oppdateringen til et menneske',
+    detail: policy.reason,
     reviewId: reviewIds.length > 0 ? Math.max(...reviewIds) : null,
   }
 }

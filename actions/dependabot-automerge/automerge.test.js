@@ -966,7 +966,9 @@ describe('selectCopilotFixCandidate', () => {
     return { writes: fake.writes, core }
   }
 
+  // Fixed texts: the trigger goes into the agent's prompt.
   const humanTrigger = 'automerge v2 overlater oppdateringen til et menneske'
+  const redTrigger = 'CI feilet på head-commiten'
   const qualifying = [
     ['a major update without a review', major(), humanTrigger, ''],
     ['a major update with a Copilot review', major({ reviews: [review()] }), humanTrigger, '7'],
@@ -985,8 +987,15 @@ describe('selectCopilotFixCandidate', () => {
     ],
     ['a major update with only a pending review', major({ reviews: [review({ state: 'PENDING' })] }), humanTrigger, ''],
     ['an update without Dependabot metadata', dependabotPr({ message: 'Bump left-pad from 1.0.0 to 2.0.0' }), humanTrigger, ''],
-    ['a patch update with red CI', dependabotPr(red), 'CI feilet på head-commiten', ''],
-    ['a major update with red CI', major(red), 'CI feilet på head-commiten', ''],
+    [
+      'a major update with a review of a commit that no longer exists',
+      major({ reviews: [review({ commitId: OLDER })] }),
+      humanTrigger,
+      '',
+    ],
+    ['a patch update with red CI', dependabotPr(red), redTrigger, ''],
+    ['a major update with red CI', major(red), redTrigger, ''],
+    ['a major update with red CI and a Copilot review', major({ ...red, reviews: [review()] }), redTrigger, '7'],
   ]
   for (const [name, pull, trigger, reviewId] of qualifying) {
     it(`selects ${name}`, async () => {
@@ -995,10 +1004,9 @@ describe('selectCopilotFixCandidate', () => {
         pr_number: '1',
         head_ref: pull.head.ref,
         head_sha: HEAD,
-        trigger: trigger === humanTrigger ? core.outputs.trigger : trigger,
+        trigger,
         review_id: reviewId,
       })
-      if (trigger === humanTrigger) assert.match(core.outputs.trigger, /^automerge v2 overlater oppdateringen til et menneske: /)
       assert.deepEqual(core.failures, [])
     })
   }
@@ -1020,7 +1028,16 @@ describe('selectCopilotFixCandidate', () => {
     ['a PR from a fork', major({ ...red, head: { ...major().head, repo: { full_name: 'someone/app' } } })],
     ['a PR on another base', major({ ...red, base: { ...major().base, ref: 'release' } })],
     ['a closed PR', major({ ...red, state: 'closed' })],
+    ['a PR with an unexpected branch name', major({ ...red, head: { ...major().head, ref: 'dependabot/npm/$(id)' } })],
   ]
+  for (const [name, pull] of skipped) {
+    it(`skips ${name}`, async () => {
+      const { core, writes } = await select([pull])
+      assert.deepEqual(core.outputs, {})
+      assert.deepEqual(writes.dispatches, [])
+      assert.deepEqual(core.failures, [])
+    })
+  }
   // Dependabot rebases between the two reads: the PR shows a new head, and the
   // commit list still shows the old commit.
   it('skips a PR whose head is not in the commit list', async () => {

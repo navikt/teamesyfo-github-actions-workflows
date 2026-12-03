@@ -197,7 +197,7 @@ jobs:
           gh pr ready "$NUMBER" --repo "$REPO" --undo || echo "::warning::Klarte ikke å gjøre PR-en om til draft."
   finalize:
     # CI-instruksen leser draft-statusen, så den venter på draft-jobben.
-    needs: [activation, agent, detection, safe_outputs, draft]
+    needs: [activation, agent, detection, head_guard, safe_outputs, draft]
     detection-gate: status-only
     # Agenten kjører bare når pre-activation har validert pr-number.
     if: always() && needs.agent.result != 'skipped'
@@ -206,12 +206,37 @@ jobs:
       issues: write
       pull-requests: write
     steps:
+      # Har head flyttet seg, er analysen utdatert og ikke publisert. Uten
+      # etiketten tar en senere kjøring PR-en igjen med den nye commiten.
+      # Ellers settes etiketten også når agenten feilet, så samme PR ikke
+      # kjøres om og om igjen.
       - name: Sett etiketten copilot-fix
+        if: ${{ needs.head_guard.result != 'failure' }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           NUMBER: ${{ github.event.inputs.pr-number }}
         run: gh pr edit "$NUMBER" --repo "$REPO" --add-label copilot-fix
+      - name: Si fra når analysen ikke ble publisert
+        if: ${{ !cancelled() && needs.head_guard.result != 'failure' && needs.safe_outputs.result != 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.inputs.pr-number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          export MARKER="<!-- copilot-fix-uten-analyse ${{ github.run_id }} -->"
+          posted=$(gh api --paginate "repos/$REPO/issues/$NUMBER/comments?per_page=100" \
+            --jq '[.[] | select(.user.login == "github-actions[bot]" and (.body | contains(env.MARKER)))] | length' \
+            | jq -s add)
+          [ "$posted" -eq 0 ] || exit 0
+          gh pr comment "$NUMBER" --repo "$REPO" --body-file - <<EOF
+          $MARKER
+          Copilot-fix kjørte, men publiserte ingen analyse. Se kjøringen: $RUN_URL
+
+          PR-en har fått etiketten copilot-fix og blir ikke tatt igjen automatisk. Fjern etiketten for å prøve på nytt.
+          EOF
       - name: Gi CI-instruks
         # Prøves igjen ved en ny kjøring av feilede jobber. Markøren hindrer en
         # ny kommentar for samme push.

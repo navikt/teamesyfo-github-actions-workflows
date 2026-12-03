@@ -13,8 +13,12 @@ The agent replaces the Copilot code review of these pull requests. A review that
 3. The selector skips a pull request that is a draft, targets another branch, comes from a fork, has commits from others than Dependabot, already has the label `copilot-fix`, or changed while the selector read it.
 4. The agent reads the release notes, changelog and migration guide between the two versions, the code, the end of the log of each failed CI job and any Copilot review. It fixes what the update requires, and builds and tests locally. The workflow fetches the logs with `actions: read` before the agent starts, installs npm dependencies with `packages: read` and `--ignore-scripts` when the repository has `pnpm-lock.yaml`, and provides a writable Gradle home and a copy of the JDK truststore, because the sandbox cannot write to `~/.gradle` and cannot read the JDK's `cacerts` link. The repository decides how in the section «Bygg og verifiser».
 5. The agent pushes one commit to the branch. The push stops when the head of the pull request has moved since the selection, when the push changes other files than `src/`, `build.gradle.kts` and `gradle/libs.versions.toml`, or when threat detection finds a problem. The head check runs just before the push, so a commit that arrives between the check and the push is not caught.
-6. The pull request gets the label `copilot-fix`, so the next run skips it, and the agent's comment: what changed upstream, what affects this repository, what it changed and ran, a recommendation and the uncertainty. After a push, the workflow adds a comment that tells how to start CI. The push uses `GITHUB_TOKEN`, so CI does not start by itself.
-7. v2 does not merge the pull request after the push, because it has a commit that is not from Dependabot. A human must approve it.
+6. The pull request gets the agent's comment: what changed upstream, what affects this repository, what it changed and ran, a recommendation and the uncertainty. After a push, the workflow adds a comment that tells how to start CI. The push uses `GITHUB_TOKEN`, so CI does not start by itself.
+7. The pull request gets the label `copilot-fix`, so the next run skips it. The outcomes are:
+   - The head moved during the run: neither the push nor the comment is published, and the label is not set. A later run analyses the new head.
+   - The agent failed, or threat detection stopped the outputs: the label is set, and the workflow comments with a link to the run. Remove the label to try again.
+   - Otherwise the label is set together with the agent's comment.
+8. v2 does not merge the pull request after the push, because it has a commit that is not from Dependabot. A human must approve it.
 
 ## Setup
 
