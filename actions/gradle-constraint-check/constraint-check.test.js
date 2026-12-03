@@ -6,7 +6,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
-const { ISSUE_TITLE, compareReports, issueMarker, report, syncIssue, validateResult } = require('./constraint-check.js')
+const { ISSUE_TITLE, compareReports, issueMarker, renderSummary, report, syncIssue, validateResult } = require('./constraint-check.js')
 
 const CLI = path.join(__dirname, 'constraint-check.js')
 const LZ4 = 'at.yawk.lz4:lz4-java'
@@ -222,6 +222,15 @@ test('validateResult rejects findings that could change the Markdown or name ano
   rejects({ complete: true, findings: [{ ...removableFinding, incomplete: true }] })
   rejects({ complete: false, findings: [removableFinding] })
   rejects([removableFinding])
+})
+
+test('the summary of an incomplete result gives no verdict per module', () => {
+  const summary = renderSummary(
+    { complete: false, findings: [{ ...removableFinding, removable: false, incomplete: true }] },
+    { configurations: ['runtimeClasspath'] },
+  )
+  assert.match(summary, /kunne ikke løse/)
+  assert.doesNotMatch(summary, /lz4-java/)
 })
 
 function fakeGitHub(issues = []) {

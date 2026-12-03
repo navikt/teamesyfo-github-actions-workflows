@@ -208,10 +208,10 @@ function renderSummary({ complete, findings }, { configurations }) {
   } else if (findings.length === 0) {
     lines.push('Bygget har ingen constraints på modulene som ble sjekket.', '')
   }
-  if (removable.length > 0) {
+  if (complete && removable.length > 0) {
     lines.push('Gradle velger samme versjon uten disse constraintene. De kan vurderes fjernet.', '', renderRemovable(removable), '')
   }
-  if (needed.length > 0) {
+  if (complete && needed.length > 0) {
     lines.push('Disse constraintene trengs fortsatt:', '')
     for (const finding of needed) {
       lines.push(
@@ -304,9 +304,8 @@ async function summarize({ core, findingsFile, configurations, modules }) {
   const result = validateResult(JSON.parse(fs.readFileSync(findingsFile, 'utf8')), splitList(modules))
   await core.summary.addRaw(renderSummary(result, { configurations: splitList(configurations) })).write()
   if (!result.complete) core.warning('Gradle kunne ikke løse alle configurations. Ingen constraint anbefales fjernet.')
-  for (const finding of result.findings.filter((f) => f.removable)) {
-    core.notice(`${finding.module}: Gradle velger ${versions(finding.selected)} også uten constrainten. Den kan vurderes fjernet.`)
-  }
+  const removable = result.findings.filter((f) => f.removable).length
+  if (removable > 0) core.notice(`${removable} Gradle-constraint(s) kan vurderes fjernet. Se job summary.`)
 }
 
 async function report({ github, context, core, findings, configurations, modules }) {

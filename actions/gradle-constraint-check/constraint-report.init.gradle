@@ -58,21 +58,6 @@ gradle.allprojects { project ->
                 def configuration = project.configurations.findByName(configurationName)
                 if (configuration == null || !configuration.canBeResolved) return
 
-                def constraints = []
-                configuration.hierarchy.each { declaring ->
-                    declaring.dependencyConstraints.each { constraint ->
-                        def key = moduleKey(constraint.group, constraint.name)
-                        if (modules.contains(key)) {
-                            constraints << [
-                                module       : key,
-                                configuration: declaring.name,
-                                version      : versionOf(constraint),
-                                reason       : constraint.reason,
-                            ]
-                        }
-                    }
-                }
-
                 def result = configuration.incoming.resolutionResult
                 def selected = [:]
                 result.allComponents.each { ResolvedComponentResult component ->
@@ -87,6 +72,22 @@ gradle.allprojects { project ->
                     .collect { it.attempted.displayName }
                     .unique()
                     .sort()
+
+                // Read after resolution, so constraints added while resolving count too.
+                def constraints = []
+                configuration.hierarchy.each { declaring ->
+                    declaring.dependencyConstraints.each { constraint ->
+                        def key = moduleKey(constraint.group, constraint.name)
+                        if (modules.contains(key)) {
+                            constraints << [
+                                module       : key,
+                                configuration: declaring.name,
+                                version      : versionOf(constraint),
+                                reason       : constraint.reason,
+                            ]
+                        }
+                    }
+                }
 
                 report.configurations[configurationName] = [
                     selected   : selected,
