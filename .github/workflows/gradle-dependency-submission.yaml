@@ -1,0 +1,89 @@
+name: Gradle dependency submission
+
+# Reusable workflow that sends the Gradle dependency graph to GitHub, so
+# Dependabot raises security alerts for Maven libraries. The graph only covers
+# runtimeClasspath: Gradle plugins and test dependencies give no alerts, but
+# still get Dependabot PRs.
+# See docs/gradle-dependency-submission.md for inputs and an example caller.
+#
+# Prerequisites in the calling job:
+#   - permissions: contents: write (Dependency submission API).
+#   - A Gradle wrapper in the build root.
+#   - Dependencies that resolve without login. The workflow passes no
+#     GitHub Packages credentials.
+#
+# Each call submits one snapshot. Calls with different build-root-directory
+# get different job correlators, so one build's snapshot does not replace the
+# other's.
+
+on:
+  workflow_call:
+    inputs:
+      java-version:
+        description: "Java version for actions/setup-java, for example 25."
+        required: true
+        type: string
+      build-root-directory:
+        description: "Path to the Gradle build root, relative to the repository root."
+        required: false
+        type: string
+        default: "."
+      exclude-projects:
+        description: "Regex for Gradle projects to leave out of the graph, for example :build-logic for an included build. Full match against the project path, or the build path for included builds."
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+jobs:
+  # Keep the job id: the default job correlator is "<caller workflow>-submit".
+  submit:
+    name: Submit Gradle dependency graph
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # Dependency submission API
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: "temurin"
+          java-version: ${{ inputs.java-version }}
+
+      # gradle/actions derives the correlator from the caller's workflow name
+      # and this job id, which is the same for every call in a run. Add the
+      # build root when it is not the repository root. An empty value keeps
+      # the action's default.
+      - name: Derive job correlator
+        id: correlator
+        shell: bash
+        env:
+          BUILD_ROOT_DIRECTORY: ${{ inputs.build-root-directory }}
+        run: |
+          set -euo pipefail
+
+          root="${BUILD_ROOT_DIRECTORY#./}"
+          root="${root%/}"
+          correlator=""
+          if [[ -n "$root" && "$root" != "." ]]; then
+            correlator="$(printf '%s-%s-%s' "$GITHUB_WORKFLOW" "$GITHUB_JOB" "$root" \
+              | tr '/' '-' \
+              | tr -cd 'A-Za-z0-9_ \t-' \
+              | tr -s ' \t' '_' \
+              | tr '[:upper:]' '[:lower:]')"
+          fi
+          echo "Job correlator: ${correlator:-<action default>}"
+          echo "value=$correlator" >> "$GITHUB_OUTPUT"
+
+      - uses: gradle/actions/dependency-submission@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        env:
+          GITHUB_DEPENDENCY_GRAPH_JOB_CORRELATOR: ${{ steps.correlator.outputs.value }}
+        with:
+          build-root-directory: ${{ inputs.build-root-directory }}
+          validate-wrappers: true
+          dependency-graph-include-configurations: "runtimeClasspath"
+          dependency-graph-exclude-projects: ${{ inputs.exclude-projects }}
