@@ -9,7 +9,7 @@ The workflow is a pilot in `syfo-oppfolgingsplan-backend` and `oppfolgingsplan-l
 1. The schedule runs on weekdays at 06:30 Oslo time. The selector `actions/dependabot-automerge/copilot-fix` checks the open Dependabot pull requests, oldest first, without AI. It starts the workflow again with the number of the first pull request that qualifies. When no pull request qualifies, the agent does not start.
 2. A pull request qualifies when CI is red on its head commit, whatever Copilot concluded, or when the newest Copilot review of the same update ends with `**Copilot-fix:** needed`. A review of an earlier Dependabot commit with the same dependencies and versions counts, as in the [Copilot review](dependabot-automerge.md#copilot-review) job.
 3. The selector skips a pull request that is a draft, targets another branch, comes from a fork, has commits from others than Dependabot, already has the label `copilot-fix`, or changed while the selector read it.
-4. The agent reads the review, the release notes and the code, fixes what is needed, and builds and tests locally. The repository decides how in the section «Bygg og verifiser».
+4. The agent reads the review, the release notes, the code and the end of the log of each failed CI job, fixes what is needed, and builds and tests locally. The workflow fetches the logs with `actions: read` before the agent starts, and provides a writable Gradle home, because the sandbox cannot write to `~/.gradle`. The repository decides how in the section «Bygg og verifiser».
 5. The agent pushes one commit to the branch. The push stops when the head of the pull request has moved since the selection, when the push changes files outside `src/`, or when threat detection finds a problem. The head check runs just before the push, so a commit that arrives between the check and the push is not caught.
 6. The pull request gets the label `copilot-fix`, so the next run skips it, and a comment that tells how to start CI. The push uses `GITHUB_TOKEN`, so CI does not start by itself.
 7. v2 does not merge the pull request after the push, because it has a commit that is not from Dependabot. A human must approve it.
@@ -91,6 +91,7 @@ max-turns: 80
 timeout-minutes: 45
 
 permissions:
+  actions: read
   contents: read
   pull-requests: read
   copilot-requests: write
