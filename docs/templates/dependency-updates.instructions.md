@@ -116,3 +116,8 @@ you did not check under "Human must verify".
   still match the Dockerfile.
 - For a GitHub Actions update, check that the inputs, outputs and permissions
   the workflows use still exist and behave the same.
+- For `@types/node`, compare the new major with the Node major that the
+  repository runs: `.node-version`, `.nvmrc`, `mise.toml`, the base image in
+  the Dockerfile or `engines` in `package.json`. A higher major describes APIs
+  that the runtime does not have. Write it under **Must change**: keep the types
+  on the runtime's major, and upgrade both together.
