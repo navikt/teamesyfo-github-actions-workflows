@@ -1,0 +1,59 @@
+name: "Dependabot Copilot-fix selector"
+description: >-
+  Selects a Dependabot pull request for the agentic workflow
+  dependabot-copilot-fix before it spends AI credits. A PR qualifies when CI is
+  red on its head, or when the newest Copilot review of the same update ends
+  with "**Copilot-fix:** needed". Uses only the job token. Never checks out or
+  runs code from a pull request. See docs/dependabot-copilot-fix.md.
+
+inputs:
+  pr-number:
+    description: >-
+      One Dependabot PR to check. Empty starts the workflow again for the oldest
+      PR that qualifies.
+    required: false
+    default: ""
+  workflow-file:
+    description: The compiled workflow to start when pr-number is empty.
+    required: false
+    default: dependabot-copilot-fix.lock.yml
+
+outputs:
+  pr_number:
+    description: The selected PR. Empty when no PR qualifies or the workflow was started again.
+    value: ${{ steps.select.outputs.pr_number }}
+  head_ref:
+    description: The branch of the selected PR.
+    value: ${{ steps.select.outputs.head_ref }}
+  head_sha:
+    description: The head commit that the selection checked.
+    value: ${{ steps.select.outputs.head_sha }}
+  trigger:
+    description: Why the PR qualifies, in Norwegian.
+    value: ${{ steps.select.outputs.trigger }}
+  review_id:
+    description: The Copilot review with the conclusion. Empty when red CI is the reason.
+    value: ${{ steps.select.outputs.review_id }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Select a Dependabot PR
+      id: select
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        REQUESTED: ${{ inputs.pr-number }}
+        WORKFLOW_FILE: ${{ inputs.workflow-file }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      with:
+        script: |
+          const automerge = require(`${process.env.ACTION_PATH}/../automerge.js`)
+          await automerge.selectCopilotFixCandidate({
+            github,
+            context,
+            core,
+            requested: process.env.REQUESTED,
+            defaultBranch: process.env.DEFAULT_BRANCH,
+            workflowFile: process.env.WORKFLOW_FILE,
+          })
