@@ -1,34 +1,30 @@
 # Dependabot Copilot-fix (pilot)
 
-`dependabot-copilot-fix` is a [GitHub Agentic Workflow](https://github.github.com/gh-aw/) that lets Copilot fix the code and tests in a Dependabot pull request that [automerge v2](dependabot-automerge.md) leaves for a human, for example a major update. Copilot pushes one commit to the Dependabot branch. A human reviews the diff, starts CI and approves.
+`dependabot-copilot-fix` is a [GitHub Agentic Workflow](https://github.github.com/gh-aw/) that lets Copilot analyse and fix each Dependabot pull request that [automerge v2](dependabot-automerge.md) leaves for a human, for example a major update. Copilot reads the upstream release notes, the code and the CI logs. When the update needs a change, Copilot pushes one commit to the Dependabot branch. It writes a comment with its analysis and a recommendation, or the workflow says that no analysis was published. A human reviews, starts CI and approves.
 
-The workflow is a pilot in `syfo-oppfolgingsplan-backend` and `oppfolgingsplan-lps-demo`. See [#299](https://github.com/navikt/teamesyfo-github-actions-workflows/issues/299).
+The workflow is a pilot. See [#299](https://github.com/navikt/teamesyfo-github-actions-workflows/issues/299).
+
+The agent replaces the Copilot code review of these pull requests. A review that `github-actions[bot]` requests, as the `review` job of v2 does, gets no GitHub MCP tools and no web search, so it cannot read the upstream release notes. Set the v2 input `copilot-review: false` in a repository that runs this workflow.
 
 ## How it works
 
-1. The schedule runs on weekdays at 06:30 Oslo time. The selector `actions/dependabot-automerge/copilot-fix` checks the open Dependabot pull requests, oldest first, without AI. It starts the workflow again with the number of the first pull request that qualifies. When no pull request qualifies, the agent does not start.
-2. A pull request qualifies when CI is red on its head commit, whatever Copilot concluded, or when the newest Copilot review of the same update ends with `**Copilot-fix:** needed`. A review of an earlier Dependabot commit with the same dependencies and versions counts, as in the [Copilot review](dependabot-automerge.md#copilot-review) job.
+1. The schedule runs at :15 and :45 between 07 and 15 on weekdays, Oslo time, a quarter of an hour after v2. The selector `actions/dependabot-automerge/copilot-fix` checks the open Dependabot pull requests, oldest first, without AI. It starts the workflow again with the number of the first pull request that qualifies. When no pull request qualifies, the agent does not start.
+2. A pull request qualifies when CI is red on its head commit, or when the [policy](dependabot-automerge.md#policy) of v2 leaves the update for a human. The selector uses the same `classifyUpdate` as v2. The newest Copilot review of the same update, if any, is passed to the agent as context.
 3. The selector skips a pull request that is a draft, targets another branch, comes from a fork, has commits from others than Dependabot, already has the label `copilot-fix`, or changed while the selector read it.
-4. The agent reads the review, the release notes, the code and the end of the log of each failed CI job, fixes what is needed, and builds and tests locally. The workflow fetches the logs with `actions: read` before the agent starts, installs npm dependencies with `packages: read` and `--ignore-scripts` when the repository has `pnpm-lock.yaml`, and provides a writable Gradle home and a copy of the JDK truststore, because the sandbox cannot write to `~/.gradle` and cannot read the JDK's `cacerts` link. The repository decides how in the section «Bygg og verifiser».
+4. The agent reads the release notes, changelog and migration guide between the two versions, the code, the end of the log of each failed CI job and any Copilot review. It fixes what the update requires, and builds and tests locally. The workflow fetches the logs with `actions: read` before the agent starts, installs npm dependencies with `packages: read` and `--ignore-scripts` when the repository has `pnpm-lock.yaml`, and provides a writable Gradle home and a copy of the JDK truststore, because the sandbox cannot write to `~/.gradle` and cannot read the JDK's `cacerts` link. The repository decides how in the section «Bygg og verifiser».
 5. The agent pushes one commit to the branch. The push stops when the head of the pull request has moved since the selection, when the push changes other files than `src/`, `build.gradle.kts` and `gradle/libs.versions.toml`, or when threat detection finds a problem. The head check runs just before the push, so a commit that arrives between the check and the push is not caught.
-6. The pull request gets the label `copilot-fix`, so the next run skips it, and a comment that tells how to start CI. The push uses `GITHUB_TOKEN`, so CI does not start by itself.
-7. v2 does not merge the pull request after the push, because it has a commit that is not from Dependabot. A human must approve it.
-
-The selector reads the conclusion from the last non-blank line outside code blocks, in each inline comment by Copilot and in the review body. Different values count as no conclusion, so only red CI can then select the pull request.
+6. The pull request gets the agent's comment: what changed upstream, what affects this repository, what it changed and ran, a recommendation and the uncertainty. After a push, the workflow adds a comment that tells how to start CI. The push uses `GITHUB_TOKEN`, so CI does not start by itself.
+7. Last, the workflow checks the pull request again and sets the label `copilot-fix`, so the next run skips it. The outcomes are:
+   - The head is no longer the validated commit or the agent's push: no label. A later run analyses the new head.
+   - The pull request has the agent's comment from this run: the label is set.
+   - No comment from this run, for example because the agent failed or threat detection stopped the outputs: the workflow comments with a link to the run, then sets the label. Remove the label to try again.
+   - A call to GitHub fails: the step fails without the label, and a later run takes the pull request again.
+   The head is checked before the comment check and again just before the label is set. A commit that arrives in the short window between the last check and the label is not caught.
+8. v2 does not merge the pull request after the push, because it has a commit that is not from Dependabot. A human must approve it.
 
 ## Setup
 
-1. Copy [`docs/templates/dependency-updates.instructions.md`](templates/dependency-updates.instructions.md) to `.github/instructions/dependency-updates.instructions.md`, and add the conclusion line. Under **Summary comment**, add the rule:
-
-   ```markdown
-   - End with a conclusion that a workflow reads. Write `needed` when Must change
-     names a change that this pull request does not handle, or when Should change
-     names a change in this repository. Otherwise write `unknown` when you could
-     not read the upstream notes or determine the impact, and `none` when you
-     could.
-   ```
-
-   Add `**Copilot-fix:** <needed, none or unknown>` as the last line of the summary format.
+1. Set `copilot-review: false` on the v2 caller in `.github/workflows/dependabot-automerge.yaml`.
 2. Create the label `copilot-fix`.
 3. Install the [gh-aw CLI](https://github.github.com/gh-aw/setup/cli/) and add `.github/workflows/dependabot-copilot-fix.md` from the [example](#consumer-workflow). Pin the selector and the import to the same commit SHA, the commit of a [release](dependabot-automerge.md#releases) of this repository.
 4. Run `gh aw compile dependabot-copilot-fix --approve` and commit the `.md`, the `.lock.yml` and `.github/aw/actions-lock.json`. `--approve` is needed the first time, because the compiler asks for approval of new actions.
@@ -54,7 +50,7 @@ model: claude-opus-5.5
 
 on:
   schedule:
-    - cron: "30 6 * * 1-5"
+    - cron: "15,45 7-15 * * 1-5"
       timezone: "Europe/Oslo"
   workflow_dispatch:
     inputs:
@@ -86,8 +82,8 @@ concurrency:
   cancel-in-progress: false
   job-discriminator: ${{ github.run_id }}
 
-max-ai-credits: 400
-max-daily-ai-credits: 800
+max-ai-credits: 1000
+max-daily-ai-credits: 5000
 max-turns: 80
 timeout-minutes: 45
 
@@ -128,5 +124,6 @@ The compiled `.lock.yml` pins the selector and the shared file to commit SHAs. A
 
 ## Known limits
 
-- Copilot reviews only what changed since its last review. A review that someone requests again for the same commit refers to the open threads and repeats no summary. The selector reads only the newest review of the update, so it then finds no conclusion.
+- The selector picks one pull request per run, so a repository with many open major updates needs several runs.
+- The agent reads upstream sources with `curl` against GitHub. Sources outside GitHub and the package registries are not reachable.
 - A human can start CI without reading the diff. CI may then deploy the agent's code to dev.
