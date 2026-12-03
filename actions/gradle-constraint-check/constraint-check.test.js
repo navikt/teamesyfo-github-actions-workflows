@@ -2,8 +2,13 @@
 
 const test = require('node:test')
 const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
 const { ISSUE_TITLE, compareReports, issueMarker, report, syncIssue, validateResult } = require('./constraint-check.js')
 
+const CLI = path.join(__dirname, 'constraint-check.js')
 const LZ4 = 'at.yawk.lz4:lz4-java'
 const SNAPPY = 'org.xerial.snappy:snappy-java'
 const MODULES = [LZ4, SNAPPY]
@@ -150,9 +155,44 @@ test('a baseline that cannot be resolved gives an incomplete result', (t) => {
         }),
       },
     }),
-    without({ [LZ4]: { ':': { runtimeClasspath: configuration({ selected: { [LZ4]: '1.15.0' } }) } } }),
+    without({}),
   )
   assert.deepEqual(result, { complete: false, findings: [] })
+})
+
+test('a constraint that is still there without it makes the result incomplete', () => {
+  const result = compareReports(
+    projects({ ':': { runtimeClasspath: configuration({ selected: { [LZ4]: '1.15.0' }, constraints: [floor(LZ4, '1.15.0')] }) } }),
+    without({
+      [LZ4]: { ':': { runtimeClasspath: configuration({ selected: { [LZ4]: '1.15.0' }, constraints: [floor(LZ4, '1.15.0')] }) } },
+    }),
+  )
+  assert.equal(result.complete, false)
+  assert.equal(result.findings[0].removable, false)
+})
+
+test('the CLI writes an incomplete result without per-module runs when the baseline cannot be resolved', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'constraint-check-'))
+  try {
+    fs.mkdirSync(path.join(directory, 'with'))
+    fs.writeFileSync(
+      path.join(directory, 'with', '%3A.json'),
+      JSON.stringify({
+        project: ':',
+        removed: null,
+        configurations: {
+          runtimeClasspath: configuration({ constraints: [floor(LZ4, '1.15.0')], unresolved: ['com.example:missing'] }),
+        },
+      }),
+    )
+    const output = path.join(directory, 'result.json')
+    const run = spawnSync(process.execPath, [CLI, 'declared', path.join(directory, 'with'), output], { encoding: 'utf8' })
+    assert.equal(run.status, 3)
+    assert.equal(run.stdout.includes('com.example:missing'), false)
+    assert.deepEqual(JSON.parse(fs.readFileSync(output, 'utf8')), { complete: false, findings: [] })
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
 })
 
 const removableFinding = {

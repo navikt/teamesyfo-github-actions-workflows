@@ -10,7 +10,7 @@ Workflowen er opt-in. Den kjører bare etter tidsplan eller når noen starter de
 2. For hver sjekket modul som har en constraint, løser Gradle dem en gang til uten constraintene på akkurat den modulen. Constraintene på de andre modulene blir stående, så et gulv vurderes aldri ut fra en graf der et annet gulv også er fjernet.
 3. Velger Gradle samme versjon av modulen i alle configurations uten constrainten, eller er modulen borte fra grafen, kan constrainten vurderes fjernet.
 
-Kan Gradle ikke løse alle sjekkede configurations uten en constraint, er resultatet ufullstendig. Da anbefales ingen constraint fjernet, og issuet blir stående som det er.
+Constraintene fjernes når task-grafen er klar, etter `afterEvaluate` og `projectsEvaluated`. Resultatet er ufullstendig i to tilfeller: når Gradle ikke kan løse alle sjekkede configurations, med alle constraints eller uten en av dem, og når en constraint fortsatt finnes i kjøringen der den skulle vært fjernet. Da anbefales ingen constraint fjernet, og issuet blir stående som det er.
 
 Resultatet står i job summary og som `notice` i kjøringen. Workflowen holder også ett issue med tittelen **Gradle-constraints som kan fjernes** oppdatert:
 

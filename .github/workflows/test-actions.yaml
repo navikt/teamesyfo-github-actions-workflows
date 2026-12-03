@@ -59,15 +59,16 @@ jobs:
           GRADLE_COMMAND: gradle
           GRADLE_PROJECT_DIR: actions/gradle-constraint-check/test-fixture
           CONSTRAINT_CHECK_FINDINGS: ${{ runner.temp }}/gradle-constraint-check-findings.json
-          CONSTRAINT_CHECK_MODULES: "at.yawk.lz4:lz4-java org.lz4:lz4-java org.xerial.snappy:snappy-java com.example:a com.example:b"
+          CONSTRAINT_CHECK_MODULES: "at.yawk.lz4:lz4-java org.lz4:lz4-java org.xerial.snappy:snappy-java com.example:a com.example:b com.example:c"
           CONSTRAINT_CHECK_CONFIGURATIONS: "runtimeClasspath testRuntimeClasspath"
         run: |
           actions/gradle-constraint-check/check.sh
           # The LZ4 floor in :root has no effect. The Snappy floor in the root
           # project raises the version. In :interacting, the floor on b is
-          # needed while the floor on a is in place.
+          # needed while the floor on a is in place. In :late, the floor on c
+          # is added after evaluation and is still needed.
           actual="$(jq -c '{complete, findings: [.findings[] | {module, removable, declaredIn}]}' "$CONSTRAINT_CHECK_FINDINGS")"
-          expected='{"complete":true,"findings":[{"module":"at.yawk.lz4:lz4-java","removable":true,"declaredIn":[":root implementation"]},{"module":"com.example:a","removable":false,"declaredIn":[":interacting implementation"]},{"module":"com.example:b","removable":false,"declaredIn":[":interacting implementation"]},{"module":"org.xerial.snappy:snappy-java","removable":false,"declaredIn":["implementation"]}]}'
+          expected='{"complete":true,"findings":[{"module":"at.yawk.lz4:lz4-java","removable":true,"declaredIn":[":root implementation"]},{"module":"com.example:a","removable":false,"declaredIn":[":interacting implementation"]},{"module":"com.example:b","removable":false,"declaredIn":[":interacting implementation"]},{"module":"com.example:c","removable":false,"declaredIn":[":late implementation"]},{"module":"org.xerial.snappy:snappy-java","removable":false,"declaredIn":["implementation"]}]}'
           if [[ "$actual" != "$expected" ]]; then
             echo "::error::Expected $expected, got $actual"
             exit 1

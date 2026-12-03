@@ -16,6 +16,7 @@ const ISSUE_AUTHOR = 'github-actions[bot]'
 const SAFE_TEXT = /^[A-Za-z0-9 ._:+\-[\](),]{1,200}$/
 const MODULE = /^[A-Za-z0-9._-]{1,100}:[A-Za-z0-9._-]{1,100}$/
 const MAX_ITEMS = 200
+const INCOMPLETE = Object.freeze({ complete: false, findings: [] })
 
 function issueMarker(runId) {
   return `${ISSUE_MARKER_PREFIX} run-id=${runId} -->`
@@ -46,6 +47,15 @@ function sameJson(a, b) {
   return JSON.stringify(a) === JSON.stringify(b)
 }
 
+function baselineResolved(withConstraints) {
+  for (const configurations of withConstraints.values()) {
+    for (const report of Object.values(configurations)) {
+      if (report.unresolved.length > 0) return false
+    }
+  }
+  return true
+}
+
 function declaredModules(withConstraints) {
   const modules = []
   for (const configurations of withConstraints.values()) {
@@ -60,17 +70,14 @@ function declaredModules(withConstraints) {
 // module in every checked configuration of every project without it, while
 // the constraints on the other modules stay in place. A module that is not in
 // the graph without its constraint counts as unchanged. If a configuration
-// cannot be resolved, with all constraints or without one of them, the check
-// is incomplete and no constraint counts as removable.
+// cannot be resolved, with all constraints or without one of them, or still
+// has the constraint that should be gone, the check is incomplete and no
+// constraint counts as removable.
 function compareReports(withConstraints, withoutConstraintOn) {
   const declarations = new Map()
-  let baselineResolved = true
+  if (!baselineResolved(withConstraints)) return INCOMPLETE
   for (const [project, configurations] of withConstraints) {
     for (const [configuration, report] of Object.entries(configurations)) {
-      if (report.unresolved.length > 0) {
-        console.error(`${location(project, configuration)} kan ikke løses: ${report.unresolved.join(', ')}.`)
-        baselineResolved = false
-      }
       for (const declaration of report.constraints) {
         if (!declarations.has(declaration.module)) declarations.set(declaration.module, [])
         declarations.get(declaration.module).push({ project, ...declaration })
@@ -90,7 +97,11 @@ function compareReports(withConstraints, withoutConstraintOn) {
       for (const [configuration, report] of Object.entries(configurations)) {
         const other = otherProject[configuration]
         if (!other) throw new Error(`Rapporten uten constraint på ${module} mangler ${project} ${configuration}.`)
-        if (other.unresolved.length > 0) incomplete.push(location(project, configuration))
+        // A constraint that is still there was added after the init script
+        // removed the others, so the run says nothing about the module.
+        if (other.unresolved.length > 0 || other.constraints.some((c) => c.module === module)) {
+          incomplete.push(location(project, configuration))
+        }
         observations.push({
           project,
           configuration,
@@ -117,7 +128,6 @@ function compareReports(withConstraints, withoutConstraintOn) {
     }
   })
 
-  if (!baselineResolved) return { complete: false, findings: [] }
   const complete = findings.every((f) => !f.incomplete)
   return { complete, findings: complete ? findings : findings.map((f) => ({ ...f, removable: false })) }
 }
@@ -311,10 +321,27 @@ async function report({ github, context, core, findings, configurations, modules
   await syncIssue({ github, context, core, result, configurations: configurationList })
 }
 
+function writeResult(output, result) {
+  fs.writeFileSync(output, JSON.stringify(result, null, 2))
+  // The values come from the caller's build and are checked before they are
+  // shown anywhere, so the log gets only counts.
+  const removable = result.findings.filter((f) => f.removable).length
+  console.log(`complete=${result.complete} modules=${result.findings.length} removable=${removable}`)
+}
+
+// declared <with> <result.json>: prints the modules that have a constraint.
+// If the baseline cannot be resolved, writes an incomplete result instead and
+// exits with 3, so no per-module run is needed.
 function main(args) {
   const [command, ...rest] = args
-  if (command === 'declared' && rest.length === 1) {
-    for (const module of declaredModules(readReports(rest[0]).projects)) console.log(module)
+  if (command === 'declared' && rest.length === 2) {
+    const [withDir, output] = rest
+    const { projects } = readReports(withDir)
+    if (!baselineResolved(projects)) {
+      writeResult(output, INCOMPLETE)
+      process.exit(3)
+    }
+    for (const module of declaredModules(projects)) console.log(module)
     return
   }
   if (command === 'compare' && rest.length >= 2) {
@@ -324,12 +351,10 @@ function main(args) {
       const { removed, projects } = readReports(directory)
       withoutConstraintOn.set(removed, projects)
     }
-    const result = compareReports(readReports(withDir).projects, withoutConstraintOn)
-    fs.writeFileSync(output, JSON.stringify(result, null, 2))
-    console.log(JSON.stringify(result, null, 2))
+    writeResult(output, compareReports(readReports(withDir).projects, withoutConstraintOn))
     return
   }
-  console.error('Bruk: node constraint-check.js declared <med> | compare <med> <resultat.json> <uten>...')
+  console.error('Bruk: node constraint-check.js declared <med> <resultat.json> | compare <med> <resultat.json> <uten>...')
   process.exit(2)
 }
 

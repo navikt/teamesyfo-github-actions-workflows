@@ -31,9 +31,11 @@ def versionOf = { constraint ->
 }
 
 if (removedModule != null) {
-    // After every project has been evaluated, so constraints that plugins add
-    // in afterEvaluate are removed too.
-    gradle.projectsEvaluated {
+    // When the task graph is ready, so constraints that build scripts and
+    // plugins add in afterEvaluate or projectsEvaluated are removed too. The
+    // report records any constraint that is still there, and the comparison
+    // then counts the result as incomplete.
+    gradle.taskGraph.whenReady {
         gradle.rootProject.allprojects { project ->
             project.configurations.each { configuration ->
                 def checked = configuration.dependencyConstraints.findAll { moduleKey(it.group, it.name) == removedModule }

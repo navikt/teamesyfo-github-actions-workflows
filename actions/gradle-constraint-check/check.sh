@@ -27,7 +27,14 @@ echo "::group::Resolve with constraints"
 run_gradle "" "$reports/with"
 echo "::endgroup::"
 
-declared_list="$(node "$script_dir/constraint-check.js" declared "$reports/with")"
+status=0
+declared_list="$(node "$script_dir/constraint-check.js" declared "$reports/with" "$findings")" || status=$?
+if [[ "$status" -eq 3 ]]; then
+  echo "::warning::Gradle could not resolve every checked configuration. No constraint is recommended for removal."
+  exit 0
+elif [[ "$status" -ne 0 ]]; then
+  exit "$status"
+fi
 declared=()
 if [[ -n "$declared_list" ]]; then
   mapfile -t declared <<<"$declared_list"
