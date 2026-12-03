@@ -33,7 +33,7 @@ The selector reads the conclusion from the last non-blank line outside code bloc
 3. Install the [gh-aw CLI](https://github.github.com/gh-aw/setup/cli/) and add `.github/workflows/dependabot-copilot-fix.md` from the [example](#consumer-workflow). Pin the selector and the import to the same commit SHA on `main` in this repository.
 4. Run `gh aw compile dependabot-copilot-fix --approve` and commit the `.md`, the `.lock.yml` and `.github/aw/actions-lock.json`. `--approve` is needed the first time, because the compiler asks for approval of new actions.
 5. Choose `ci-start`:
-   - `ready-for-review`: the workflow converts the pull request to a draft after the push. CI must listen to `pull_request` type `ready_for_review`. A human presses **Ready for review** to start CI.
+   - `ready-for-review`: the workflow converts the pull request to a draft after the push. GitHub requires `contents: write` for this, so a separate job does it without checking out code. CI must listen to `pull_request` type `ready_for_review`. A human presses **Ready for review** to start CI.
    - `empty-commit`: the comment asks a human to push an empty commit to start CI.
 
    In both cases, CI that deploys pull requests to dev also deploys the branch with the agent's code.
