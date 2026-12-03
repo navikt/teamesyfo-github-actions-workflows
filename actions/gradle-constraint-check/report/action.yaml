@@ -12,6 +12,9 @@ inputs:
   configurations:
     description: "The configurations the check action checked."
     required: true
+  modules:
+    description: "The modules the check action checked. Findings for other modules are rejected."
+    required: true
 
 runs:
   using: "composite"
@@ -22,6 +25,7 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
         FINDINGS: ${{ inputs.findings }}
         CONFIGURATIONS: ${{ inputs.configurations }}
+        MODULES: ${{ inputs.modules }}
       with:
         script: |
           const check = require(`${process.env.ACTION_PATH}/../constraint-check.js`)
@@ -31,4 +35,5 @@ runs:
             core,
             findings: process.env.FINDINGS,
             configurations: process.env.CONFIGURATIONS,
+            modules: process.env.MODULES,
           })

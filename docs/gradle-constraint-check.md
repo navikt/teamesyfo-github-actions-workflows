@@ -2,25 +2,30 @@
 
 `gradle-constraint-check.yaml` finner Gradle-constraints som ikke lenger påvirker hvilken versjon Gradle velger. Typiske eksempler er sikkerhetsgulv for transitive avhengigheter, som LZ4 og Snappy fra Kafka. Når biblioteket som drar inn avhengigheten selv har kommet forbi gulvet, gjør constrainten ingenting. Workflowen sier fra, slik at gulvet ikke blir liggende for alltid.
 
-Workflowen er opt-in og kjører på default-branchen. Den påvirker ikke Dependabot-PR-er, merge queue, automerge eller deploy, og den feiler ikke fordi en constraint kan fjernes.
+Workflowen er opt-in. Den kjører bare etter tidsplan eller når noen starter den manuelt på default-branchen. Andre hendelser og brancher hopper over begge jobbene. Den påvirker ikke Dependabot-PR-er, merge queue, automerge eller deploy, og den feiler ikke fordi en constraint kan fjernes.
 
 ## Slik virker den
 
-1. Gradle løser de sjekkede configurations, som standard `runtimeClasspath` og `testRuntimeClasspath`, i alle prosjekter i bygget.
-2. Gradle løser dem en gang til, etter at constraintene på de sjekkede modulene er fjernet fra alle configurations.
+1. Gradle løser de sjekkede configurations i alle prosjekter i bygget. Standard er `runtimeClasspath` og `testRuntimeClasspath`.
+2. For hver sjekket modul som har en constraint, løser Gradle dem en gang til uten constraintene på akkurat den modulen. Constraintene på de andre modulene blir stående, så et gulv vurderes aldri ut fra en graf der et annet gulv også er fjernet.
 3. Velger Gradle samme versjon av modulen i alle configurations uten constrainten, eller er modulen borte fra grafen, kan constrainten vurderes fjernet.
 
-Kan Gradle ikke løse alle sjekkede configurations uten constraintene, er resultatet ufullstendig. Da anbefales ingen constraint fjernet, og issuet blir stående som det er.
+Kan Gradle ikke løse alle sjekkede configurations uten en constraint, er resultatet ufullstendig. Da anbefales ingen constraint fjernet, og issuet blir stående som det er.
 
-Resultatet står i job summary og som `notice` i kjøringen. På default-branchen holder workflowen ett issue med tittelen **Gradle-constraints som kan fjernes** oppdatert:
+Resultatet står i job summary og som `notice` i kjøringen. Workflowen holder også ett issue med tittelen **Gradle-constraints som kan fjernes** oppdatert:
 
 - Workflowen oppretter issuet første gang en constraint kan fjernes.
-- Den oppdaterer issuet når listen endres.
+- Den oppdaterer issuet ved hver kjøring så lenge noe kan fjernes.
 - Den lukker issuet med en kommentar når ingen constraints kan fjernes lenger.
 
 Workflowen fjerner aldri en constraint selv og åpner ingen PR.
 
-Workflowen har to jobber. `check` kjører Gradle-bygget i repoet og har bare `contents: read` og `packages: read`. `report` oppdaterer issuet med `issues: write`, kjører bare på default-branchen og sjekker ikke ut eller kjører koden i repoet. To kjøringer oppdaterer aldri issuet samtidig.
+Workflowen har to jobber:
+
+- `check` kjører Gradle-bygget i repoet og har bare `contents: read` og `packages: read`.
+- `report` oppdaterer issuet med `issues: write`. Den sjekker ikke ut og kjører ikke koden i repoet.
+
+`report` godtar bare funn for modulene i `modules`, og bare koordinater, versjoner og navn på configurations uten Markdown-tegn. To kjøringer oppdaterer aldri issuet samtidig. Issuet husker hvilken kjøring som skrev det sist, og resultatet fra en eldre kjøring forkastes.
 
 ## Begrensninger
 
@@ -79,4 +84,6 @@ CONSTRAINT_CHECK_CONFIGURATIONS="runtimeClasspath testRuntimeClasspath" \
   path/to/teamesyfo-github-actions-workflows/actions/gradle-constraint-check/check.sh
 ```
 
-Kjør kommandoen fra rotmappen til Gradle-prosjektet. Resultatet skrives til filen i `CONSTRAINT_CHECK_FINDINGS`.
+Kjør kommandoen fra rotmappen til Gradle-prosjektet. Resultatet skrives som JSON til filen i `CONSTRAINT_CHECK_FINDINGS`. `complete` er `false` hvis en configuration ikke kunne løses, og `findings` har én oppføring per sjekket modul som har en constraint.
+
+Sjekken kjører Gradle én gang med alle constraints, og én gang til for hver modul som har en constraint.

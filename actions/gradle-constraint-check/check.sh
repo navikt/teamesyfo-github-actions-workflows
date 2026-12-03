@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Resolves the checked configurations twice, with and without the checked
-# constraints, and writes the comparison to $CONSTRAINT_CHECK_FINDINGS.
+# Resolves the checked configurations once with all constraints, and once more
+# for each checked module that has a constraint, without the constraints on
+# that module only. Writes the comparison to $CONSTRAINT_CHECK_FINDINGS.
 # See docs/gradle-constraint-check.md.
 set -euo pipefail
 
@@ -23,11 +24,20 @@ run_gradle() {
 }
 
 echo "::group::Resolve with constraints"
-run_gradle false "$reports/with"
+run_gradle "" "$reports/with"
 echo "::endgroup::"
 
-echo "::group::Resolve without the checked constraints"
-run_gradle true "$reports/without"
-echo "::endgroup::"
+declared_list="$(node "$script_dir/constraint-check.js" declared "$reports/with")"
+declared=()
+if [[ -n "$declared_list" ]]; then
+  mapfile -t declared <<<"$declared_list"
+fi
+without_dirs=()
+for i in "${!declared[@]}"; do
+  echo "::group::Resolve without the constraints on ${declared[$i]}"
+  run_gradle "${declared[$i]}" "$reports/without-$i"
+  echo "::endgroup::"
+  without_dirs+=("$reports/without-$i")
+done
 
-node "$script_dir/constraint-check.js" compare "$reports/with" "$reports/without" "$findings"
+node "$script_dir/constraint-check.js" compare "$reports/with" "$findings" "${without_dirs[@]}"

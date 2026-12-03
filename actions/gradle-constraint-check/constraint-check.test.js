@@ -2,10 +2,11 @@
 
 const test = require('node:test')
 const assert = require('node:assert/strict')
-const { ISSUE_MARKER, ISSUE_TITLE, compareReports, syncIssue } = require('./constraint-check.js')
+const { ISSUE_TITLE, compareReports, issueMarker, report, syncIssue, validateResult } = require('./constraint-check.js')
 
 const LZ4 = 'at.yawk.lz4:lz4-java'
 const SNAPPY = 'org.xerial.snappy:snappy-java'
+const MODULES = [LZ4, SNAPPY]
 
 function configuration({ selected = {}, constraints = [], unresolved = [] } = {}) {
   return { selected, constraints, unresolved }
@@ -15,107 +16,143 @@ function floor(module, version) {
   return { module, configuration: 'implementation', version, reason: null }
 }
 
-function reports(entries) {
+function projects(entries) {
   return new Map(Object.entries(entries))
 }
 
+function without(entries) {
+  return new Map(Object.entries(entries).map(([module, reports]) => [module, projects(reports)]))
+}
+
 test('a floor is removable when every configuration selects the same version without it', () => {
-  const findings = compareReports(
-    reports({
+  const result = compareReports(
+    projects({
       ':': {
         runtimeClasspath: configuration({ selected: { [LZ4]: '1.15.0' }, constraints: [floor(LZ4, '1.15.0')] }),
         testRuntimeClasspath: configuration({ selected: { [LZ4]: '1.15.0' }, constraints: [floor(LZ4, '1.15.0')] }),
       },
     }),
-    reports({
-      ':': {
-        runtimeClasspath: configuration({ selected: { [LZ4]: '1.15.0' } }),
-        testRuntimeClasspath: configuration({ selected: { [LZ4]: '1.15.0' } }),
+    without({
+      [LZ4]: {
+        ':': {
+          runtimeClasspath: configuration({ selected: { [LZ4]: '1.15.0' } }),
+          testRuntimeClasspath: configuration({ selected: { [LZ4]: '1.15.0' } }),
+        },
       },
     }),
   )
-  assert.equal(findings.length, 1)
-  assert.equal(findings[0].removable, true)
-  assert.deepEqual(findings[0].floors, ['1.15.0'])
-  assert.deepEqual(findings[0].declaredIn, ['implementation'])
+  assert.equal(result.complete, true)
+  assert.equal(result.findings.length, 1)
+  assert.equal(result.findings[0].removable, true)
+  assert.deepEqual(result.findings[0].floors, ['1.15.0'])
+  assert.deepEqual(result.findings[0].declaredIn, ['implementation'])
+})
+
+test('each floor is judged only by the run without its own constraint', () => {
+  const withAll = projects({
+    ':': {
+      runtimeClasspath: configuration({
+        selected: { [LZ4]: '1.15.0', [SNAPPY]: '1.1.10.8' },
+        constraints: [floor(LZ4, '1.15.0'), floor(SNAPPY, '1.1.10.8')],
+      }),
+    },
+  })
+  const result = compareReports(
+    withAll,
+    without({
+      [LZ4]: { ':': { runtimeClasspath: configuration({ selected: { [LZ4]: '1.10.1', [SNAPPY]: '1.1.10.8' } }) } },
+      [SNAPPY]: { ':': { runtimeClasspath: configuration({ selected: { [LZ4]: '1.15.0', [SNAPPY]: '1.1.10.7' } }) } },
+    }),
+  )
+  assert.deepEqual(
+    result.findings.map((f) => [f.module, f.removable]),
+    [
+      [LZ4, false],
+      [SNAPPY, false],
+    ],
+  )
 })
 
 test('a floor is needed when one configuration in another project changes without it', () => {
-  const findings = compareReports(
-    reports({
+  const result = compareReports(
+    projects({
       ':app': { runtimeClasspath: configuration({ selected: { [SNAPPY]: '1.1.10.8' }, constraints: [floor(SNAPPY, '1.1.10.8')] }) },
       ':kafka': { testRuntimeClasspath: configuration({ selected: { [SNAPPY]: '1.1.10.8' } }) },
     }),
-    reports({
-      ':app': { runtimeClasspath: configuration({ selected: { [SNAPPY]: '1.1.10.8' } }) },
-      ':kafka': { testRuntimeClasspath: configuration({ selected: { [SNAPPY]: '1.1.10.7' } }) },
+    without({
+      [SNAPPY]: {
+        ':app': { runtimeClasspath: configuration({ selected: { [SNAPPY]: '1.1.10.8' } }) },
+        ':kafka': { testRuntimeClasspath: configuration({ selected: { [SNAPPY]: '1.1.10.7' } }) },
+      },
     }),
   )
-  assert.equal(findings[0].removable, false)
-  assert.deepEqual(findings[0].changedIn, [':kafka testRuntimeClasspath'])
+  assert.equal(result.findings[0].removable, false)
+  assert.deepEqual(result.findings[0].changedIn, [':kafka testRuntimeClasspath'])
 })
 
-test('a floor on a module that is no longer in the graph is removable', () => {
-  const findings = compareReports(
-    reports({ ':': { runtimeClasspath: configuration({ constraints: [floor(SNAPPY, '1.1.10.8')] }) } }),
-    reports({ ':': { runtimeClasspath: configuration() } }),
+test('a module that is not in the graph without its constraint counts as unchanged', () => {
+  const result = compareReports(
+    projects({ ':': { runtimeClasspath: configuration({ selected: { [SNAPPY]: '1.1.10.8' }, constraints: [floor(SNAPPY, '1.1.10.8')] }) } }),
+    without({ [SNAPPY]: { ':': { runtimeClasspath: configuration() } } }),
   )
-  assert.equal(findings[0].removable, true)
-  assert.deepEqual(findings[0].selected, [])
+  assert.equal(result.findings[0].removable, true)
 })
 
-test('a module that leaves the graph without the constraint counts as unchanged', () => {
-  const findings = compareReports(
-    reports({ ':': { runtimeClasspath: configuration({ selected: { [SNAPPY]: '1.1.10.8' }, constraints: [floor(SNAPPY, '1.1.10.8')] }) } }),
-    reports({ ':': { runtimeClasspath: configuration() } }),
-  )
-  assert.equal(findings[0].removable, true)
-})
-
-test('no floor is removable when another configuration cannot resolve without the constraints', () => {
-  const findings = compareReports(
-    reports({
+test('a configuration that cannot be resolved without a constraint makes the result incomplete', () => {
+  const result = compareReports(
+    projects({
       ':': { runtimeClasspath: configuration({ selected: { [LZ4]: '1.15.0' }, constraints: [floor(LZ4, '1.15.0')] }) },
       ':other': { testRuntimeClasspath: configuration() },
     }),
-    reports({
-      ':': { runtimeClasspath: configuration({ selected: { [LZ4]: '1.15.0' } }) },
-      ':other': { testRuntimeClasspath: configuration({ unresolved: ['com.example:lib'] }) },
+    without({
+      [LZ4]: {
+        ':': { runtimeClasspath: configuration({ selected: { [LZ4]: '1.15.0' } }) },
+        ':other': { testRuntimeClasspath: configuration({ unresolved: ['com.example:lib'] }) },
+      },
     }),
   )
-  assert.equal(findings[0].removable, false)
-  assert.equal(findings[0].incomplete, true)
-  assert.deepEqual(findings[0].changedIn, [':other testRuntimeClasspath'])
-})
-
-test('a floor is needed when the build cannot resolve without the constraints', () => {
-  const findings = compareReports(
-    reports({ ':': { runtimeClasspath: configuration({ constraints: [floor(SNAPPY, '1.1.10.8')] }) } }),
-    reports({ ':': { runtimeClasspath: configuration({ unresolved: ['org.xerial.snappy:snappy-java'] }) } }),
-  )
-  assert.equal(findings[0].removable, false)
+  assert.equal(result.complete, false)
+  assert.equal(result.findings[0].removable, false)
+  assert.deepEqual(result.findings[0].changedIn, [':other testRuntimeClasspath'])
 })
 
 test('modules without a declared constraint are not reported', () => {
-  const findings = compareReports(
-    reports({ ':': { runtimeClasspath: configuration({ selected: { [LZ4]: '1.8.0' } }) } }),
-    reports({ ':': { runtimeClasspath: configuration({ selected: { [LZ4]: '1.8.0' } }) } }),
+  const result = compareReports(
+    projects({ ':': { runtimeClasspath: configuration({ selected: { [LZ4]: '1.8.0' } }) } }),
+    without({}),
   )
-  assert.deepEqual(findings, [])
+  assert.deepEqual(result, { complete: true, findings: [] })
 })
 
 test('an unresolvable build fails instead of reporting', () => {
   assert.throws(
-    () =>
-      compareReports(
-        reports({ ':': { runtimeClasspath: configuration({ unresolved: ['com.example:missing'] }) } }),
-        reports({ ':': { runtimeClasspath: configuration() } }),
-      ),
+    () => compareReports(projects({ ':': { runtimeClasspath: configuration({ unresolved: ['com.example:missing'] }) } }), without({})),
     /kan ikke løses/,
   )
 })
 
-function fakeGitHub(openIssues = []) {
+const removableFinding = {
+  module: LZ4,
+  removable: true,
+  incomplete: false,
+  floors: ['1.15.0'],
+  selected: ['1.15.0'],
+  selectedWithout: ['1.15.0'],
+  declaredIn: ['implementation'],
+  changedIn: [],
+}
+const removable = { complete: true, findings: [removableFinding] }
+
+test('validateResult rejects findings that could change the Markdown or name another module', () => {
+  assert.deepEqual(validateResult(removable, MODULES), removable)
+  assert.throws(() => validateResult({ ...removable, findings: [{ ...removableFinding, floors: ['1.0`\n# x'] }] }, MODULES), /Ugyldig/)
+  assert.throws(() => validateResult({ ...removable, findings: [{ ...removableFinding, declaredIn: ['a | b'] }] }, MODULES), /Ugyldig/)
+  assert.throws(() => validateResult({ ...removable, findings: [{ ...removableFinding, module: 'evil:mod' }] }, MODULES), /Ugyldig/)
+  assert.throws(() => validateResult({ complete: true, findings: [{ ...removableFinding, incomplete: true }] }, MODULES), /Ugyldig/)
+  assert.throws(() => validateResult([removableFinding], MODULES), /Ugyldig/)
+})
+
+function fakeGitHub(issues = []) {
   const calls = []
   const record = (name) => async (args) => {
     calls.push({ name, args })
@@ -124,7 +161,7 @@ function fakeGitHub(openIssues = []) {
   const github = {
     paginate: async (_method, args) => {
       calls.push({ name: 'list', args })
-      return openIssues
+      return issues
     },
     rest: {
       issues: {
@@ -141,67 +178,60 @@ function fakeGitHub(openIssues = []) {
 const context = {
   repo: { owner: 'navikt', repo: 'app' },
   serverUrl: 'https://github.com',
-  runId: 1,
+  runId: 100,
   sha: 'abcdef0123456789',
 }
-const core = { info: () => {} }
-const removable = [
-  { module: LZ4, removable: true, floors: ['1.15.0'], selected: ['1.15.0'], declaredIn: ['implementation'] },
-]
+const core = { info: () => {}, warning: () => {} }
+const configurations = ['runtimeClasspath']
 
 test('syncIssue creates the issue when a floor is removable', async () => {
   const { github, calls } = fakeGitHub()
-  await syncIssue({ github, context, core, findings: removable, configurations: ['runtimeClasspath'] })
+  await syncIssue({ github, context, core, result: removable, configurations })
   assert.equal(calls[0].args.creator, 'github-actions[bot]')
+  assert.equal(calls[0].args.state, 'all')
   const create = calls.find((c) => c.name === 'create')
   assert.equal(create.args.title, ISSUE_TITLE)
-  assert.ok(create.args.body.startsWith(ISSUE_MARKER))
+  assert.ok(create.args.body.startsWith(issueMarker(100)))
   assert.match(create.args.body, /at\.yawk\.lz4:lz4-java/)
 })
 
-test('syncIssue leaves an issue alone when only the run changed', async () => {
-  const { github: first, calls: firstCalls } = fakeGitHub()
-  await syncIssue({ github: first, context, core, findings: removable, configurations: ['runtimeClasspath'] })
-  const body = firstCalls.find((c) => c.name === 'create').args.body
+test('syncIssue updates the open issue', async () => {
+  const { github, calls } = fakeGitHub([{ number: 7, state: 'open', body: `${issueMarker(90)}\nold list` }])
+  await syncIssue({ github, context, core, result: removable, configurations })
+  assert.deepEqual(calls.map((c) => c.name), ['list', 'update'])
+  assert.equal(calls[1].args.issue_number, 7)
+  assert.ok(calls[1].args.body.startsWith(issueMarker(100)))
+})
 
-  const { github, calls } = fakeGitHub([{ number: 7, body }])
-  await syncIssue({
-    github,
-    context: { ...context, runId: 2, sha: '1234567890abcdef' },
-    core,
-    findings: removable,
-    configurations: ['runtimeClasspath'],
-  })
+test('syncIssue ignores the result of a run older than the last one that wrote an issue', async () => {
+  const { github, calls } = fakeGitHub([{ number: 7, state: 'closed', body: `${issueMarker(120)}\nclosed` }])
+  await syncIssue({ github, context, core, result: removable, configurations })
   assert.deepEqual(calls.map((c) => c.name), ['list'])
 })
 
-test('syncIssue updates the issue when the list changes', async () => {
-  const { github, calls } = fakeGitHub([{ number: 7, body: `${ISSUE_MARKER}\nold list` }])
-  await syncIssue({ github, context, core, findings: removable, configurations: ['runtimeClasspath'] })
-  assert.deepEqual(calls.map((c) => c.name), ['list', 'update'])
-  assert.equal(calls[1].args.issue_number, 7)
-  assert.match(calls[1].args.body, /at\.yawk\.lz4:lz4-java/)
-})
-
-test('syncIssue leaves the issue alone when the result is incomplete', async () => {
-  const { github, calls } = fakeGitHub([{ number: 7, body: `${ISSUE_MARKER}\nold list` }])
-  await syncIssue({
-    github,
-    context,
-    core: { ...core, warning: () => {} },
-    findings: [{ ...removable[0], removable: false, incomplete: true }],
-    configurations: ['runtimeClasspath'],
-  })
+test('syncIssue leaves the issue alone when the result is incomplete, also without findings', async () => {
+  const { github, calls } = fakeGitHub([{ number: 7, state: 'open', body: `${issueMarker(90)}\nold list` }])
+  await syncIssue({ github, context, core, result: { complete: false, findings: [] }, configurations })
   assert.deepEqual(calls, [])
 })
 
 test('syncIssue closes the issue when nothing is removable any more', async () => {
   const { github, calls } = fakeGitHub([
-    { number: 7, body: `${ISSUE_MARKER}\nold` },
-    { number: 8, body: 'unrelated' },
+    { number: 7, state: 'open', body: `${issueMarker(90)}\nold` },
+    { number: 8, state: 'open', body: 'unrelated' },
   ])
-  await syncIssue({ github, context, core, findings: [], configurations: ['runtimeClasspath'] })
+  await syncIssue({ github, context, core, result: { complete: true, findings: [] }, configurations })
   assert.deepEqual(calls.map((c) => c.name), ['list', 'comment', 'update'])
   assert.equal(calls[2].args.issue_number, 7)
   assert.equal(calls[2].args.state, 'closed')
+  assert.ok(calls[2].args.body.startsWith(issueMarker(100)))
+})
+
+test('report rejects output that is not valid JSON before it calls GitHub', async () => {
+  const { github, calls } = fakeGitHub()
+  await assert.rejects(
+    report({ github, context, core, findings: 'not json', configurations: 'runtimeClasspath', modules: MODULES.join(' ') }),
+    /Ugyldig/,
+  )
+  assert.deepEqual(calls, [])
 })

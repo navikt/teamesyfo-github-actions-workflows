@@ -1,7 +1,8 @@
 // Writes the versions Gradle selects for the checked modules, and the
 // constraints the build declares for them, to one JSON file per project.
-// With CONSTRAINT_CHECK_REMOVE=true it first removes those constraints, so a
-// second run shows what Gradle selects without them.
+// With CONSTRAINT_CHECK_REMOVE=<group:name> it first removes the constraints
+// on that one module, so the run shows what Gradle selects without them while
+// the other constraints stay in place.
 // See docs/gradle-constraint-check.md.
 
 import groovy.json.JsonOutput
@@ -13,10 +14,13 @@ def splitList = { String value -> (value ?: '').split(/[\s,]+/).findAll { it } a
 def modules = splitList(System.getenv('CONSTRAINT_CHECK_MODULES'))
 def configurationNames = splitList(System.getenv('CONSTRAINT_CHECK_CONFIGURATIONS'))
 def outputPath = System.getenv('CONSTRAINT_CHECK_OUTPUT_DIR')
-def removeConstraints = System.getenv('CONSTRAINT_CHECK_REMOVE') == 'true'
+def removedModule = System.getenv('CONSTRAINT_CHECK_REMOVE') ?: null
 
 if (modules.isEmpty() || configurationNames.isEmpty() || !outputPath) {
     throw new GradleException('CONSTRAINT_CHECK_MODULES, CONSTRAINT_CHECK_CONFIGURATIONS and CONSTRAINT_CHECK_OUTPUT_DIR must be set.')
+}
+if (removedModule != null && !modules.contains(removedModule)) {
+    throw new GradleException("CONSTRAINT_CHECK_REMOVE must be one of CONSTRAINT_CHECK_MODULES, not ${removedModule}.")
 }
 
 def moduleKey = { group, name -> "${group}:${name}".toString() }
@@ -26,13 +30,13 @@ def versionOf = { constraint ->
     version.strictVersion ?: version.requiredVersion ?: version.preferredVersion ?: ''
 }
 
-if (removeConstraints) {
+if (removedModule != null) {
     // After every project has been evaluated, so constraints that plugins add
     // in afterEvaluate are removed too.
     gradle.projectsEvaluated {
         gradle.rootProject.allprojects { project ->
             project.configurations.each { configuration ->
-                def checked = configuration.dependencyConstraints.findAll { modules.contains(moduleKey(it.group, it.name)) }
+                def checked = configuration.dependencyConstraints.findAll { moduleKey(it.group, it.name) == removedModule }
                 if (!checked.isEmpty()) {
                     configuration.dependencyConstraints.removeAll(checked)
                 }
@@ -47,7 +51,7 @@ gradle.allprojects { project ->
         task.description = 'Reports the versions Gradle selects for the checked modules.'
         task.notCompatibleWithConfigurationCache('Resolves configurations when it runs.')
         task.doLast {
-            def report = [project: project.path, configurations: [:]]
+            def report = [project: project.path, removed: removedModule, configurations: [:]]
             configurationNames.each { configurationName ->
                 def configuration = project.configurations.findByName(configurationName)
                 if (configuration == null || !configuration.canBeResolved) return
