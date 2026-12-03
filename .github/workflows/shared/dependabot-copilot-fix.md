@@ -183,8 +183,6 @@ jobs:
             echo "::error::PR #$NUMBER har head $actual, ikke $EXPECTED. Pusher ikke."
             exit 1
           fi
-  # Setter etiketten uansett utfall, slik at neste kjøring ikke tar samme PR.
-  # CI-instruksen kommer bare når en push er bekreftet.
   # CI lytter på ready_for_review i repoer med ci-start: ready-for-review.
   # GitHub krever contents: write for å gjøre en PR om til draft. Jobben sjekker
   # ikke ut kode og kjører bare én gh-kommando, så finalize beholder smalere
