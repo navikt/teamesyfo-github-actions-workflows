@@ -141,6 +141,7 @@ jobs:
       exclude-patterns:
         - "navikt/teamesyfo-github-actions-workflows*"
   ```
+- Set `time: "06:00"` and `timezone: Europe/Oslo` in the schedule of every `updates` entry in `dependabot.yml`. CI then finishes before the first run at 07:00, so merges and deploys happen early in the morning and do not compete with your own pull requests in the merge queue. Without `timezone`, Dependabot reads `time` as UTC. Without `time`, it picks a random time.
 - The caller runs both jobs. The permissions above cover both.
 - Add the caller only after you have created and tested the environment (steps 2–3 in the [quick start](#quick-start)). If the environment does not exist when the workflow runs, GitHub creates it without protection rules.
 - The caller must pass the secret by name. Until the [key rotation](#migrate-from-v1), the workflow gets the existing key from the repository secret. After the rotation, the secret exists only in the environment, and the environment secret takes precedence over the secret that the caller passes.
