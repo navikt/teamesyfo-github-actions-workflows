@@ -236,11 +236,15 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          head=$(gh api "repos/$REPO/pulls/$NUMBER" --jq .head.sha)
-          if [ "$head" != "$VALIDATED_SHA" ] && [ "$head" != "$PUSHED_SHA" ]; then
+          head_is_known() {
+            local head
+            # set -e gjelder ikke i et ||-uttrykk, så feil må gi exit her.
+            head=$(gh api "repos/$REPO/pulls/$NUMBER" --jq .head.sha) || exit 1
+            [ "$head" = "$VALIDATED_SHA" ] || [ "$head" = "$PUSHED_SHA" ] && return 0
             echo "PR #$NUMBER har fått head $head under kjøringen. Ingen etikett, så en senere kjøring tar den nye commiten."
-            exit 0
-          fi
+            return 1
+          }
+          head_is_known || exit 0
           export ANALYSIS="\"run_id\":\"$RUN_ID\""
           export MARKER="<!-- copilot-fix-uten-analyse $RUN_ID -->"
           found=$(gh api --paginate "repos/$REPO/issues/$NUMBER/comments?per_page=100" \
@@ -251,9 +255,12 @@ jobs:
           $MARKER
           Copilot-fix kjørte, men publiserte ingen analyse. Se kjøringen: $RUN_URL
 
-          PR-en har fått etiketten copilot-fix og blir ikke tatt igjen automatisk. Fjern etiketten for å prøve på nytt.
+          Har PR-en etiketten copilot-fix, blir den ikke tatt igjen automatisk. Fjern etiketten for å prøve på nytt.
           EOF
           fi
+          # Ny sjekk rett før merkingen. Et kort vindu mellom oppslaget og
+          # merkingen gjenstår.
+          head_is_known || exit 0
           gh pr edit "$NUMBER" --repo "$REPO" --add-label copilot-fix
       - name: Gi CI-instruks
         # Prøves igjen ved en ny kjøring av feilede jobber. Markøren hindrer en

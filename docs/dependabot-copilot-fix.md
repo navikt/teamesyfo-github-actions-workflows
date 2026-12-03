@@ -19,6 +19,7 @@ The agent replaces the Copilot code review of these pull requests. A review that
    - The pull request has the agent's comment from this run: the label is set.
    - No comment from this run, for example because the agent failed or threat detection stopped the outputs: the workflow comments with a link to the run, then sets the label. Remove the label to try again.
    - A call to GitHub fails: the step fails without the label, and a later run takes the pull request again.
+   The head is checked before the comment check and again just before the label is set. A commit that arrives in the short window between the last check and the label is not caught.
 8. v2 does not merge the pull request after the push, because it has a commit that is not from Dependabot. A human must approve it.
 
 ## Setup
