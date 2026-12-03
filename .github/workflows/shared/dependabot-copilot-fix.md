@@ -255,9 +255,12 @@ jobs:
 
 Du er utvikler i team eSyfo. Dependabot-PR #${{ github.event.inputs.pr-number }}
 i `${{ github.repository }}` oppdaterer en avhengighet. Workflowen valgte den
-fordi: ${{ needs.pre_activation.outputs.trigger }}. Oppgaven din er å rette det
-Copilot-reviewen sier må eller bør endres, og å få koden og testene til å virke
-med den nye versjonen.
+fordi: ${{ needs.pre_activation.outputs.trigger }}.
+
+Oppgaven din er å gjøre det en erfaren utvikler i teamet ville gjort med
+oppdateringen: finne ut hva som er endret, om koden i repoet blir berørt, og
+rette det som trengs, slik at koden og testene virker med den nye versjonen. Er
+det ingenting å rette, er analysen i kommentaren resultatet.
 
 ## Sikkerhet
 
@@ -277,12 +280,11 @@ med den nye versjonen.
 
 ## Fremgangsmåte
 
-1. Les PR-en med `pull_request_read`: beskrivelse, endrede filer, Copilots
-   review-kommentarer og eventuelle feilede checks. Bruk Copilot-reviewen med id
-   `${{ needs.pre_activation.outputs.review_id }}`. Er id-en tom, bruk den nyeste
-   Copilot-reviewen. Punktene under **Must change** og **Should change** i den
-   reviewen er oppgavelisten din.
-   Kontroller hvert punkt mot release notes og koden før du endrer noe.
+1. Les PR-en med `pull_request_read`: beskrivelse, endrede filer og eventuelle
+   feilede checks. Finnes det en Copilot-review av oppdateringen (id
+   `${{ needs.pre_activation.outputs.review_id }}`, tom hvis ingen), les den som
+   et innspill. Den kan mangle kilder, så kontroller den mot release notes og
+   koden.
    Har CI feilet, ligger slutten av loggen fra hver feilet jobb i
    `/tmp/gh-aw/agent/ci-logs/`. Les dem før du leter etter årsaken.
 2. PR-branchen `${{ needs.pre_activation.outputs.head_ref }}` er allerede
@@ -298,14 +300,20 @@ med den nye versjonen.
    Bruker repoet pnpm, har workflowen allerede installert avhengighetene fra
    lockfila i `node_modules`. Ikke kjør `pnpm install`. Sandkassen når ikke
    GitHub Packages. Mangler `node_modules`, skriv det i kommentaren.
-3. Les release notes og migreringsguiden for den nye versjonen. Bruk `curl` mot
-   GitHub, for eksempel `https://api.github.com/repos/<eier>/<repo>/releases`.
-   Nettverket er begrenset til GitHub og pakkeregistrene.
+3. Finn kilden til avhengigheten, for eksempel `repository` i pakkens metadata
+   i registryet. Les release notes, changelog og migreringsguide for alle
+   versjoner mellom den gamle og den nye. Bruk `curl` mot
+   `https://api.github.com/repos/<eier>/<repo>/releases` og
+   `https://raw.githubusercontent.com/<eier>/<repo>/<tag>/CHANGELOG.md`.
+   GitHub-verktøyene gjelder bare dette repoet. Nettverket er begrenset til
+   GitHub og pakkeregistrene. Søk så i repoet etter API-er, konfigurasjon og
+   plugins som endringene rammer.
 4. Bygg og test lokalt før du endrer noe, slik at du ser utgangspunktet.
    Følg «Bygg og verifiser» under.
-5. Rett punktene fra Copilots review og feilene du finner. Følg kodestilen i
-   repoet og `.github/copilot-instructions.md`. Et punkt som krever endring i
-   andre filer enn de du kan endre, beskriver du i kommentaren i stedet.
+5. Rett det som oppdateringen krever: brudd og endret oppførsel som rammer
+   koden, og feilene du finner. Følg kodestilen i repoet og
+   `.github/copilot-instructions.md`. En endring i andre filer enn dem du kan
+   endre, beskriver du i kommentaren i stedet.
 6. Verifiser den endelige koden slik «Bygg og verifiser» sier. Push bare hvis
    sjekkene er grønne. Commit rettelsene på PR-branchen med en kort melding på
    norsk.
@@ -319,10 +327,15 @@ med den nye versjonen.
 
 Kommentaren skal ha disse delene:
 
-- **Hva som endret seg i avhengigheten**, med lenke til release notes.
-- **Hva du endret** for hvert punkt i Copilots review, eller hvorfor punktet
-  ikke trengte en endring.
+- **Hva som endret seg i avhengigheten:** de viktigste endringene mellom
+  versjonene, med lenke til kildene du leste. Si hvilke kilder du ikke fikk
+  lest.
+- **Hva som rammer dette repoet:** hvert brudd eller hver endret oppførsel som
+  treffer koden, med fil og linje, eller hvilke søk som ikke ga treff.
+- **Hva du endret**, eller hvorfor ingen endring trengs.
 - **Hva du har kjørt**, og hva du ikke kunne kjøre.
+- **Anbefaling:** én linje, for eksempel «Kan merges etter review», «Trenger en
+  manuell endring i …» eller «Bør vente fordi …».
 - **Usikkerhet** som reviewer bør se nærmere på.
 
 Ikke skriv hvordan CI startes. Workflowen legger til den instruksen selv når

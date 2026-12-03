@@ -652,8 +652,8 @@ const RED_CI_CONCLUSIONS = new Set(['failure', 'timed_out', 'startup_failure'])
 // Runs before the workflow copilot-fix spends AI credits. With a PR number it
 // checks that PR and sets the outputs that the agent uses. Without one it starts
 // the workflow for the oldest Dependabot PR that qualifies. A PR qualifies when
-// CI is red on its head, or when the newest Copilot review of the same update
-// concludes that something must be fixed.
+// CI is red on its head, or when the automerge policy leaves the update for a
+// human. The newest Copilot review of the same update, if any, is context.
 async function selectCopilotFixCandidate({ github, context, core, requested, defaultBranch, workflowFile }) {
   const { owner, repo } = context.repo
   if (requested && !/^[0-9]+$/.test(requested)) {
@@ -711,19 +711,12 @@ async function assessCopilotFixCandidate({ api, pull, defaultBranch }) {
   if (checkRuns.some((run) => RED_CI_CONCLUSIONS.has(run.conclusion))) {
     return { trigger: 'CI feilet på head-commiten' }
   }
+  const policy = classifyUpdate(parseUpdatedDependencies(head.commit.message), await dependabotEcosystem(api, pull))
+  if (policy.automerge) return { reason: `automerge v2 merger oppdateringen selv (${policy.reason})` }
   const reviewIds = await findCopilotReviewsOfUpdate({ api, pull, head })
-  if (reviewIds.length === 0) return { reason: 'har ingen Copilot-konklusjon for denne oppdateringen, og CI er ikke rød' }
-  const reviewId = Math.max(...reviewIds)
-  const verdict = readCopilotFixVerdict(await readCopilotReview({ api, reviewId }))
-  switch (verdict) {
-    case 'needed':
-      return { trigger: 'Copilot-reviewen sier at noe bør rettes', reviewId }
-    case '':
-      return { reason: 'har ingen Copilot-konklusjon for denne oppdateringen, og CI er ikke rød' }
-    case 'conflicting':
-      return { reason: 'Copilot-reviewen har motstridende konklusjoner, og CI er ikke rød' }
-    default:
-      return { reason: `Copilot-reviewen konkluderer med «${verdict}», og CI er ikke rød` }
+  return {
+    trigger: `automerge v2 overlater oppdateringen til et menneske: ${policy.reason}`,
+    reviewId: reviewIds.length > 0 ? Math.max(...reviewIds) : null,
   }
 }
 
@@ -762,53 +755,6 @@ async function hasUpdate(api, sha, key) {
   return commit?.author?.login === DEPENDABOT_LOGIN && updateKey(parseUpdatedDependencies(commit.commit.message)) === key
 }
 
-async function readCopilotReview({ api: { github, owner, repo, pull_number }, reviewId }) {
-  const { data: review } = await github.rest.pulls.getReview({ owner, repo, pull_number, review_id: reviewId })
-  const comments = await github.paginate(github.rest.pulls.listCommentsForReview, {
-    owner,
-    repo,
-    pull_number,
-    review_id: reviewId,
-    per_page: 100,
-  })
-  return {
-    body: review.body ?? '',
-    comments: comments.filter((comment) => COPILOT_LOGINS.has(comment.user?.login)).map((comment) => comment.body ?? ''),
-  }
-}
-
-const COPILOT_FIX_CONCLUSION = /^\*\*Copilot-fix:\*\*[ \t]*`?(needed|none|unknown)`?[ \t]*$/
-const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/
-// GitHub ends the text of a Copilot review with a line about the review effort.
-const REVIEW_EFFORT = /\n[ \t]*<sub>Review effort:[^<\n]*<\/sub>[ \t\r\n]*$/
-
-// The template in dependency-updates.instructions.md asks Copilot to end its
-// summary with the line **Copilot-fix:** needed, none or unknown. Different
-// values in the review body and the comments give "conflicting".
-function readCopilotFixVerdict({ body, comments }) {
-  const values = new Set([body.replace(REVIEW_EFFORT, ''), ...comments].map(lastConclusion).filter(Boolean))
-  if (values.size === 0) return ''
-  return values.size === 1 ? [...values][0] : 'conflicting'
-}
-
-// Reads the last non-blank line outside code blocks. Like CommonMark, only a
-// fence of the same character and at least the same length closes a block.
-function lastConclusion(text) {
-  let fence = null
-  let last = ''
-  for (const line of text.split('\n').map((value) => value.replace(/\r$/, ''))) {
-    const marker = line.match(FENCE)
-    if (fence) {
-      if (marker && marker[1][0] === fence.char && marker[1].length >= fence.length && /^[ \t]*$/.test(marker[2])) fence = null
-    } else if (marker && (marker[1][0] === '~' || !marker[2].includes('`'))) {
-      fence = { char: marker[1][0], length: marker[1].length }
-    } else if (!/^[ \t]*$/.test(line)) {
-      last = line
-    }
-  }
-  return last.match(COPILOT_FIX_CONCLUSION)?.[1] ?? ''
-}
-
 module.exports = {
   parseUpdatedDependencies,
   classifyUpdate,
@@ -819,6 +765,5 @@ module.exports = {
   findMergeCandidates,
   approveAndMerge,
   requestCopilotReviews,
-  readCopilotFixVerdict,
   selectCopilotFixCandidate,
 }

@@ -2,9 +2,9 @@ name: "Dependabot Copilot-fix selector"
 description: >-
   Selects a Dependabot pull request for the agentic workflow
   dependabot-copilot-fix before it spends AI credits. A PR qualifies when CI is
-  red on its head, or when the newest Copilot review of the same update ends
-  with "**Copilot-fix:** needed". Uses only the job token. Never checks out or
-  runs code from a pull request. See docs/dependabot-copilot-fix.md.
+  red on its head, or when the automerge policy leaves the update for a human.
+  Uses only the job token. Never checks out or runs code from a pull request.
+  See docs/dependabot-copilot-fix.md.
 
 inputs:
   pr-number:
@@ -32,7 +32,7 @@ outputs:
     description: Why the PR qualifies, in Norwegian.
     value: ${{ steps.select.outputs.trigger }}
   review_id:
-    description: The Copilot review with the conclusion. Empty when red CI is the reason.
+    description: The newest Copilot review of the same update, as context. Empty when there is none.
     value: ${{ steps.select.outputs.review_id }}
 
 runs:
