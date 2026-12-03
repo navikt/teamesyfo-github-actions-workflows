@@ -14,6 +14,7 @@ const ISSUE_AUTHOR = 'github-actions[bot]'
 // Everything the issue shows comes from the caller's Gradle build. Only plain
 // coordinates, versions and configuration names may reach the Markdown.
 const SAFE_TEXT = /^[A-Za-z0-9 ._:+\-[\](),]{1,200}$/
+const MODULE = /^[A-Za-z0-9._-]{1,100}:[A-Za-z0-9._-]{1,100}$/
 const MAX_ITEMS = 200
 
 function issueMarker(runId) {
@@ -59,16 +60,16 @@ function declaredModules(withConstraints) {
 // module in every checked configuration of every project without it, while
 // the constraints on the other modules stay in place. A module that is not in
 // the graph without its constraint counts as unchanged. If a configuration
-// cannot be resolved without the constraint, the result for that module is
-// incomplete and the whole check counts as incomplete.
+// cannot be resolved, with all constraints or without one of them, the check
+// is incomplete and no constraint counts as removable.
 function compareReports(withConstraints, withoutConstraintOn) {
   const declarations = new Map()
+  let baselineResolved = true
   for (const [project, configurations] of withConstraints) {
     for (const [configuration, report] of Object.entries(configurations)) {
       if (report.unresolved.length > 0) {
-        throw new Error(
-          `${project} ${configuration} kan ikke løses: ${report.unresolved.join(', ')}. Rett bygget før sjekken kan kjøre.`,
-        )
+        console.error(`${location(project, configuration)} kan ikke løses: ${report.unresolved.join(', ')}.`)
+        baselineResolved = false
       }
       for (const declaration of report.constraints) {
         if (!declarations.has(declaration.module)) declarations.set(declaration.module, [])
@@ -116,7 +117,9 @@ function compareReports(withConstraints, withoutConstraintOn) {
     }
   })
 
-  return { complete: findings.every((f) => !f.incomplete), findings }
+  if (!baselineResolved) return { complete: false, findings: [] }
+  const complete = findings.every((f) => !f.incomplete)
+  return { complete, findings: complete ? findings : findings.map((f) => ({ ...f, removable: false })) }
 }
 
 function invalid(message) {
@@ -126,7 +129,7 @@ function invalid(message) {
 function safeList(value, name) {
   if (!Array.isArray(value) || value.length > MAX_ITEMS) invalid(`${name} er ikke en liste.`)
   for (const item of value) {
-    if (typeof item !== 'string' || !SAFE_TEXT.test(item)) invalid(`${name} inneholder ${JSON.stringify(item)}.`)
+    if (typeof item !== 'string' || !SAFE_TEXT.test(item)) invalid(`${name} inneholder tekst som ikke er tillatt.`)
   }
   return value
 }
@@ -139,9 +142,11 @@ function validateResult(value, modules) {
   const allowed = new Set(modules)
   const findings = value.findings.map((finding) => {
     if (!finding || typeof finding !== 'object') invalid('et funn er ikke et objekt.')
-    if (!allowed.has(finding.module)) invalid(`${JSON.stringify(finding.module)} er ikke en sjekket modul.`)
+    if (typeof finding.module !== 'string' || !MODULE.test(finding.module) || !allowed.has(finding.module)) {
+      invalid('module er ikke en av de sjekkede modulene.')
+    }
     if (typeof finding.removable !== 'boolean' || typeof finding.incomplete !== 'boolean') {
-      invalid(`${finding.module} mangler removable eller incomplete.`)
+      invalid('et funn mangler removable eller incomplete.')
     }
     return {
       module: finding.module,
@@ -154,7 +159,8 @@ function validateResult(value, modules) {
       changedIn: safeList(finding.changedIn, 'changedIn'),
     }
   })
-  if (value.complete !== findings.every((f) => !f.incomplete)) invalid('complete stemmer ikke med funnene.')
+  if (value.complete && findings.some((f) => f.incomplete)) invalid('complete stemmer ikke med funnene.')
+  if (!value.complete && findings.some((f) => f.removable)) invalid('et ufullstendig resultat anbefaler fjerning.')
   return { complete: value.complete, findings }
 }
 
@@ -184,12 +190,13 @@ function renderSummary({ complete, findings }, { configurations }) {
   const removable = findings.filter((f) => f.removable)
   const needed = findings.filter((f) => !f.removable)
   const lines = ['## Gradle-constraints', '']
-  if (findings.length === 0) lines.push('Bygget har ingen constraints på modulene som ble sjekket.', '')
   if (!complete) {
     lines.push(
-      'Uten en av constraintene kunne Gradle ikke løse alle configurations. Ingen constraint anbefales fjernet før det er rettet, og issuet blir stående som det er.',
+      'Gradle kunne ikke løse alle configurations, med alle constraints eller uten en av dem. Se loggen. Ingen constraint anbefales fjernet før det er rettet, og issuet blir stående som det er.',
       '',
     )
+  } else if (findings.length === 0) {
+    lines.push('Bygget har ingen constraints på modulene som ble sjekket.', '')
   }
   if (removable.length > 0) {
     lines.push('Gradle velger samme versjon uten disse constraintene. De kan vurderes fjernet.', '', renderRemovable(removable), '')
@@ -286,6 +293,7 @@ async function syncIssue({ github, context, core, result, configurations }) {
 async function summarize({ core, findingsFile, configurations, modules }) {
   const result = validateResult(JSON.parse(fs.readFileSync(findingsFile, 'utf8')), splitList(modules))
   await core.summary.addRaw(renderSummary(result, { configurations: splitList(configurations) })).write()
+  if (!result.complete) core.warning('Gradle kunne ikke løse alle configurations. Ingen constraint anbefales fjernet.')
   for (const finding of result.findings.filter((f) => f.removable)) {
     core.notice(`${finding.module}: Gradle velger ${versions(finding.selected)} også uten constrainten. Den kan vurderes fjernet.`)
   }

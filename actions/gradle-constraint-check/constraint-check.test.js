@@ -98,22 +98,36 @@ test('a module that is not in the graph without its constraint counts as unchang
   assert.equal(result.findings[0].removable, true)
 })
 
-test('a configuration that cannot be resolved without a constraint makes the result incomplete', () => {
+test('a configuration that cannot be resolved without one constraint stops every recommendation', () => {
   const result = compareReports(
     projects({
-      ':': { runtimeClasspath: configuration({ selected: { [LZ4]: '1.15.0' }, constraints: [floor(LZ4, '1.15.0')] }) },
+      ':': {
+        runtimeClasspath: configuration({
+          selected: { [LZ4]: '1.15.0', [SNAPPY]: '1.1.10.8' },
+          constraints: [floor(LZ4, '1.15.0'), floor(SNAPPY, '1.1.10.8')],
+        }),
+      },
       ':other': { testRuntimeClasspath: configuration() },
     }),
     without({
       [LZ4]: {
-        ':': { runtimeClasspath: configuration({ selected: { [LZ4]: '1.15.0' } }) },
+        ':': { runtimeClasspath: configuration({ selected: { [LZ4]: '1.15.0', [SNAPPY]: '1.1.10.8' } }) },
         ':other': { testRuntimeClasspath: configuration({ unresolved: ['com.example:lib'] }) },
+      },
+      [SNAPPY]: {
+        ':': { runtimeClasspath: configuration({ selected: { [LZ4]: '1.15.0', [SNAPPY]: '1.1.10.8' } }) },
+        ':other': { testRuntimeClasspath: configuration() },
       },
     }),
   )
   assert.equal(result.complete, false)
-  assert.equal(result.findings[0].removable, false)
-  assert.deepEqual(result.findings[0].changedIn, [':other testRuntimeClasspath'])
+  assert.deepEqual(
+    result.findings.map((f) => [f.module, f.removable, f.incomplete]),
+    [
+      [LZ4, false, true],
+      [SNAPPY, false, false],
+    ],
+  )
 })
 
 test('modules without a declared constraint are not reported', () => {
@@ -124,11 +138,21 @@ test('modules without a declared constraint are not reported', () => {
   assert.deepEqual(result, { complete: true, findings: [] })
 })
 
-test('an unresolvable build fails instead of reporting', () => {
-  assert.throws(
-    () => compareReports(projects({ ':': { runtimeClasspath: configuration({ unresolved: ['com.example:missing'] }) } }), without({})),
-    /kan ikke løses/,
+test('a baseline that cannot be resolved gives an incomplete result', (t) => {
+  t.mock.method(console, 'error', () => {})
+  const result = compareReports(
+    projects({
+      ':': {
+        runtimeClasspath: configuration({
+          selected: { [LZ4]: '1.15.0' },
+          constraints: [floor(LZ4, '1.15.0')],
+          unresolved: ['com.example:missing'],
+        }),
+      },
+    }),
+    without({ [LZ4]: { ':': { runtimeClasspath: configuration({ selected: { [LZ4]: '1.15.0' } }) } } }),
   )
+  assert.deepEqual(result, { complete: false, findings: [] })
 })
 
 const removableFinding = {
@@ -145,11 +169,19 @@ const removable = { complete: true, findings: [removableFinding] }
 
 test('validateResult rejects findings that could change the Markdown or name another module', () => {
   assert.deepEqual(validateResult(removable, MODULES), removable)
-  assert.throws(() => validateResult({ ...removable, findings: [{ ...removableFinding, floors: ['1.0`\n# x'] }] }, MODULES), /Ugyldig/)
-  assert.throws(() => validateResult({ ...removable, findings: [{ ...removableFinding, declaredIn: ['a | b'] }] }, MODULES), /Ugyldig/)
-  assert.throws(() => validateResult({ ...removable, findings: [{ ...removableFinding, module: 'evil:mod' }] }, MODULES), /Ugyldig/)
-  assert.throws(() => validateResult({ complete: true, findings: [{ ...removableFinding, incomplete: true }] }, MODULES), /Ugyldig/)
-  assert.throws(() => validateResult([removableFinding], MODULES), /Ugyldig/)
+  const rejects = (value, modules = MODULES) => {
+    assert.throws(
+      () => validateResult(value, modules),
+      (error) => /Ugyldig/.test(error.message) && !error.message.includes('#') && !error.message.includes('`'),
+    )
+  }
+  rejects({ ...removable, findings: [{ ...removableFinding, floors: ['1.0`\n# x'] }] })
+  rejects({ ...removable, findings: [{ ...removableFinding, declaredIn: ['a | b'] }] })
+  rejects({ ...removable, findings: [{ ...removableFinding, module: 'evil:mod' }] })
+  rejects({ ...removable, findings: [{ ...removableFinding, module: '`a`:#b' }] }, ['`a`:#b'])
+  rejects({ complete: true, findings: [{ ...removableFinding, incomplete: true }] })
+  rejects({ complete: false, findings: [removableFinding] })
+  rejects([removableFinding])
 })
 
 function fakeGitHub(issues = []) {
@@ -209,9 +241,16 @@ test('syncIssue ignores the result of a run older than the last one that wrote a
   assert.deepEqual(calls.map((c) => c.name), ['list'])
 })
 
-test('syncIssue leaves the issue alone when the result is incomplete, also without findings', async () => {
+test('report leaves the issue alone when the result is incomplete, also without findings', async () => {
   const { github, calls } = fakeGitHub([{ number: 7, state: 'open', body: `${issueMarker(90)}\nold list` }])
-  await syncIssue({ github, context, core, result: { complete: false, findings: [] }, configurations })
+  await report({
+    github,
+    context,
+    core,
+    findings: JSON.stringify({ complete: false, findings: [] }),
+    configurations: 'runtimeClasspath',
+    modules: MODULES.join(' '),
+  })
   assert.deepEqual(calls, [])
 })
 
