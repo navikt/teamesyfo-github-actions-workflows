@@ -141,7 +141,7 @@ jobs:
   # En ny kjøring av feilede jobber gjenbruker aktiveringen fra første forsøk.
   # De betalte jobbene kjører derfor bare i første forsøk.
   agent:
-    needs: [pre_activation, activation]
+    needs: [pre_activation, activation, validated]
     if: github.run_attempt == '1'
   detection:
     if: github.run_attempt == '1'
@@ -150,6 +150,19 @@ jobs:
   # så bare første forsøk får pushe.
   safe_outputs:
     if: needs.head_guard.result == 'success' && github.run_attempt == '1'
+  # Gjør den validerte head-commiten tilgjengelig for finalize. gh-aw lar ikke
+  # status-only-jobber lese outputs fra pre_activation, bare fra egne jobber
+  # som kjører før agenten.
+  validated:
+    needs: [pre_activation]
+    if: needs.pre_activation.outputs.pr_number != ''
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      head_sha: ${{ needs.pre_activation.outputs.head_sha }}
+    steps:
+      - name: Videreformidle validert head-commit
+        run: 'echo "Validert head: ${{ needs.pre_activation.outputs.head_sha }}"'
   # Stopper pushen hvis PR-en har fått en ny commit etter at agenten startet.
   head_guard:
     needs: [pre_activation, activation, agent, detection]
@@ -197,7 +210,7 @@ jobs:
           gh pr ready "$NUMBER" --repo "$REPO" --undo || echo "::warning::Klarte ikke å gjøre PR-en om til draft."
   finalize:
     # CI-instruksen leser draft-statusen, så den venter på draft-jobben.
-    needs: [pre_activation, activation, agent, detection, head_guard, safe_outputs, draft]
+    needs: [activation, validated, agent, detection, head_guard, safe_outputs, draft]
     detection-gate: status-only
     # Agenten kjører bare når pre-activation har validert pr-number.
     if: always() && needs.agent.result != 'skipped'
@@ -217,7 +230,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           NUMBER: ${{ github.event.inputs.pr-number }}
-          VALIDATED_SHA: ${{ needs.pre_activation.outputs.head_sha }}
+          VALIDATED_SHA: ${{ needs.validated.outputs.head_sha }}
           PUSHED_SHA: ${{ needs.safe_outputs.outputs.push_commit_sha }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
