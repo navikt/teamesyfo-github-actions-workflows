@@ -1,6 +1,6 @@
 # Dependabot Copilot-fix (pilot)
 
-`dependabot-copilot-fix` is a [GitHub Agentic Workflow](https://github.github.com/gh-aw/) that lets Copilot analyse and fix each Dependabot pull request that [automerge v2](dependabot-automerge.md) leaves for a human, for example a major update. Copilot reads the upstream release notes, the code and the CI logs. When the update needs a change, Copilot pushes one commit to the Dependabot branch. It always writes a comment with its analysis and a recommendation. A human reviews, starts CI and approves.
+`dependabot-copilot-fix` is a [GitHub Agentic Workflow](https://github.github.com/gh-aw/) that lets Copilot analyse and fix each Dependabot pull request that [automerge v2](dependabot-automerge.md) leaves for a human, for example a major update. Copilot reads the upstream release notes, the code and the CI logs. When the update needs a change, Copilot pushes one commit to the Dependabot branch. It writes a comment with its analysis and a recommendation, or the workflow says that no analysis was published. A human reviews, starts CI and approves.
 
 The workflow is a pilot. See [#299](https://github.com/navikt/teamesyfo-github-actions-workflows/issues/299).
 
@@ -14,10 +14,11 @@ The agent replaces the Copilot code review of these pull requests. A review that
 4. The agent reads the release notes, changelog and migration guide between the two versions, the code, the end of the log of each failed CI job and any Copilot review. It fixes what the update requires, and builds and tests locally. The workflow fetches the logs with `actions: read` before the agent starts, installs npm dependencies with `packages: read` and `--ignore-scripts` when the repository has `pnpm-lock.yaml`, and provides a writable Gradle home and a copy of the JDK truststore, because the sandbox cannot write to `~/.gradle` and cannot read the JDK's `cacerts` link. The repository decides how in the section «Bygg og verifiser».
 5. The agent pushes one commit to the branch. The push stops when the head of the pull request has moved since the selection, when the push changes other files than `src/`, `build.gradle.kts` and `gradle/libs.versions.toml`, or when threat detection finds a problem. The head check runs just before the push, so a commit that arrives between the check and the push is not caught.
 6. The pull request gets the agent's comment: what changed upstream, what affects this repository, what it changed and ran, a recommendation and the uncertainty. After a push, the workflow adds a comment that tells how to start CI. The push uses `GITHUB_TOKEN`, so CI does not start by itself.
-7. The pull request gets the label `copilot-fix`, so the next run skips it. The outcomes are:
-   - The head moved during the run: neither the push nor the comment is published, and the label is not set. A later run analyses the new head.
-   - The agent failed, or threat detection stopped the outputs: the label is set, and the workflow comments with a link to the run. Remove the label to try again.
-   - Otherwise the label is set together with the agent's comment.
+7. Last, the workflow checks the pull request again and sets the label `copilot-fix`, so the next run skips it. The outcomes are:
+   - The head is no longer the validated commit or the agent's push: no label. A later run analyses the new head.
+   - The pull request has the agent's comment from this run: the label is set.
+   - No comment from this run, for example because the agent failed or threat detection stopped the outputs: the workflow comments with a link to the run, then sets the label. Remove the label to try again.
+   - A call to GitHub fails: the step fails without the label, and a later run takes the pull request again.
 8. v2 does not merge the pull request after the push, because it has a commit that is not from Dependabot. A human must approve it.
 
 ## Setup

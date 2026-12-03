@@ -197,7 +197,7 @@ jobs:
           gh pr ready "$NUMBER" --repo "$REPO" --undo || echo "::warning::Klarte ikke å gjøre PR-en om til draft."
   finalize:
     # CI-instruksen leser draft-statusen, så den venter på draft-jobben.
-    needs: [activation, agent, detection, head_guard, safe_outputs, draft]
+    needs: [pre_activation, activation, agent, detection, head_guard, safe_outputs, draft]
     detection-gate: status-only
     # Agenten kjører bare når pre-activation har validert pr-number.
     if: always() && needs.agent.result != 'skipped'
@@ -206,37 +206,42 @@ jobs:
       issues: write
       pull-requests: write
     steps:
-      # Har head flyttet seg, er analysen utdatert og ikke publisert. Uten
-      # etiketten tar en senere kjøring PR-en igjen med den nye commiten.
-      # Ellers settes etiketten også når agenten feilet, så samme PR ikke
-      # kjøres om og om igjen.
-      - name: Sett etiketten copilot-fix
-        if: ${{ needs.head_guard.result != 'failure' }}
+      # Etiketten settes sist, og bare når PR-en har fått en kommentar fra
+      # denne kjøringen: analysen eller en reservekommentar. Har head flyttet
+      # seg, er analysen utdatert. Da settes ingen etikett, og en senere
+      # kjøring analyserer den nye commiten. Feiler et kall, stopper steget
+      # uten etikett, så PR-en blir tatt igjen.
+      - name: Bekreft kommentar og sett etiketten copilot-fix
+        if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           NUMBER: ${{ github.event.inputs.pr-number }}
-        run: gh pr edit "$NUMBER" --repo "$REPO" --add-label copilot-fix
-      - name: Si fra når analysen ikke ble publisert
-        if: ${{ !cancelled() && needs.head_guard.result != 'failure' && needs.safe_outputs.result != 'success' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          NUMBER: ${{ github.event.inputs.pr-number }}
+          VALIDATED_SHA: ${{ needs.pre_activation.outputs.head_sha }}
+          PUSHED_SHA: ${{ needs.safe_outputs.outputs.push_commit_sha }}
+          RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          export MARKER="<!-- copilot-fix-uten-analyse ${{ github.run_id }} -->"
-          posted=$(gh api --paginate "repos/$REPO/issues/$NUMBER/comments?per_page=100" \
-            --jq '[.[] | select(.user.login == "github-actions[bot]" and (.body | contains(env.MARKER)))] | length' \
+          head=$(gh api "repos/$REPO/pulls/$NUMBER" --jq .head.sha)
+          if [ "$head" != "$VALIDATED_SHA" ] && [ "$head" != "$PUSHED_SHA" ]; then
+            echo "PR #$NUMBER har fått head $head under kjøringen. Ingen etikett, så en senere kjøring tar den nye commiten."
+            exit 0
+          fi
+          export ANALYSIS="\"run_id\":\"$RUN_ID\""
+          export MARKER="<!-- copilot-fix-uten-analyse $RUN_ID -->"
+          found=$(gh api --paginate "repos/$REPO/issues/$NUMBER/comments?per_page=100" \
+            --jq '[.[] | select(.user.login == "github-actions[bot]" and ((.body | contains("gh-aw-execution") and contains(env.ANALYSIS)) or (.body | contains(env.MARKER))))] | length' \
             | jq -s add)
-          [ "$posted" -eq 0 ] || exit 0
-          gh pr comment "$NUMBER" --repo "$REPO" --body-file - <<EOF
+          if [ "$found" -eq 0 ]; then
+            gh pr comment "$NUMBER" --repo "$REPO" --body-file - <<EOF
           $MARKER
           Copilot-fix kjørte, men publiserte ingen analyse. Se kjøringen: $RUN_URL
 
           PR-en har fått etiketten copilot-fix og blir ikke tatt igjen automatisk. Fjern etiketten for å prøve på nytt.
           EOF
+          fi
+          gh pr edit "$NUMBER" --repo "$REPO" --add-label copilot-fix
       - name: Gi CI-instruks
         # Prøves igjen ved en ny kjøring av feilede jobber. Markøren hindrer en
         # ny kommentar for samme push.
