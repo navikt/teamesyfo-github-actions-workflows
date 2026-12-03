@@ -44,8 +44,9 @@ pre-agent-steps:
   - name: Kopier Java-truststoren for agenten
     run: |
       set -euo pipefail
-      command -v java > /dev/null || exit 0
-      java_home=$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")
+      # setup-java setter JAVA_HOME. Uten Java trenger agenten ingen truststore.
+      java_home=${JAVA_HOME:-}
+      [ -n "$java_home" ] || exit 0
       mkdir -p /tmp/gh-aw/agent/certs
       cp "$(readlink -f "$java_home/lib/security/cacerts")" /tmp/gh-aw/agent/certs/cacerts
   # Agenten har ikke tilgang til Actions-loggene. Slutten av loggen fra hver
