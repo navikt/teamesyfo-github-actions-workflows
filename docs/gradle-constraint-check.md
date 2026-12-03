@@ -10,6 +10,8 @@ Workflowen er opt-in og kjører på default-branchen. Den påvirker ikke Dependa
 2. Gradle løser dem en gang til, etter at constraintene på de sjekkede modulene er fjernet fra alle configurations.
 3. Velger Gradle samme versjon av modulen i alle configurations uten constrainten, eller er modulen borte fra grafen, kan constrainten vurderes fjernet.
 
+Kan Gradle ikke løse alle sjekkede configurations uten constraintene, er resultatet ufullstendig. Da anbefales ingen constraint fjernet, og issuet blir stående som det er.
+
 Resultatet står i job summary og som `notice` i kjøringen. På default-branchen holder workflowen ett issue med tittelen **Gradle-constraints som kan fjernes** oppdatert:
 
 - Workflowen oppretter issuet første gang en constraint kan fjernes.
@@ -17,6 +19,8 @@ Resultatet står i job summary og som `notice` i kjøringen. På default-branche
 - Den lukker issuet med en kommentar når ingen constraints kan fjernes lenger.
 
 Workflowen fjerner aldri en constraint selv og åpner ingen PR.
+
+Workflowen har to jobber. `check` kjører Gradle-bygget i repoet og har bare `contents: read` og `packages: read`. `report` oppdaterer issuet med `issues: write`, kjører bare på default-branchen og sjekker ikke ut eller kjører koden i repoet. To kjøringer oppdaterer aldri issuet samtidig.
 
 ## Begrensninger
 
@@ -69,10 +73,10 @@ Sjekken kjører én gang i uken, i tillegg til når noen starter den manuelt.
 ## Kjøre sjekken lokalt
 
 ```bash
-CONSTRAINT_CHECK_WORK_DIR=/tmp/gradle-constraint-check \
+CONSTRAINT_CHECK_FINDINGS=/tmp/gradle-constraint-check-findings.json \
 CONSTRAINT_CHECK_MODULES="at.yawk.lz4:lz4-java org.xerial.snappy:snappy-java" \
 CONSTRAINT_CHECK_CONFIGURATIONS="runtimeClasspath testRuntimeClasspath" \
   path/to/teamesyfo-github-actions-workflows/actions/gradle-constraint-check/check.sh
 ```
 
-Kjør kommandoen fra rotmappen til Gradle-prosjektet. Resultatet skrives til `findings.json` i `CONSTRAINT_CHECK_WORK_DIR`.
+Kjør kommandoen fra rotmappen til Gradle-prosjektet. Resultatet skrives til filen i `CONSTRAINT_CHECK_FINDINGS`.

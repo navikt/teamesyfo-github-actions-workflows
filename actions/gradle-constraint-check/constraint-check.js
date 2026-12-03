@@ -36,10 +36,12 @@ function sameJson(a, b) {
 
 // A constraint can be removed when Gradle selects the same version of the
 // module in every checked configuration of every project without it. A module
-// that disappears from the graph counts as unchanged. A dependency that cannot
-// be resolved without the constraints counts as a change for every module.
+// that is not in the graph without the constraint counts as unchanged. If any
+// checked configuration cannot be resolved without the constraints, the result
+// is incomplete and no constraint counts as removable.
 function compareReports(withConstraints, withoutConstraints) {
   const modules = new Map()
+  const incomplete = []
   const moduleEntry = (module) => {
     if (!modules.has(module)) modules.set(module, { module, declarations: [], observations: [] })
     return modules.get(module)
@@ -57,33 +59,18 @@ function compareReports(withConstraints, withoutConstraints) {
       }
       const other = without[configuration]
       if (!other) throw new Error(`Rapporten uten constraints mangler ${project} ${configuration}.`)
+      if (other.unresolved.length > 0) incomplete.push(location(project, configuration))
 
       for (const declaration of report.constraints) {
         moduleEntry(declaration.module).declarations.push({ project, ...declaration })
       }
-      const names = unique([...Object.keys(report.selected), ...Object.keys(other.selected)])
-      for (const module of names) {
+      for (const module of unique([...Object.keys(report.selected), ...Object.keys(other.selected)])) {
         moduleEntry(module).observations.push({
           project,
           configuration,
           withConstraint: report.selected[module] ?? null,
           withoutConstraint: other.selected[module] ?? null,
-          unresolvedWithout: other.unresolved,
         })
-      }
-      if (other.unresolved.length > 0) {
-        for (const declaration of report.constraints) {
-          const entry = moduleEntry(declaration.module)
-          if (!entry.observations.some((o) => o.project === project && o.configuration === configuration)) {
-            entry.observations.push({
-              project,
-              configuration,
-              withConstraint: null,
-              withoutConstraint: null,
-              unresolvedWithout: other.unresolved,
-            })
-          }
-        }
       }
     }
   }
@@ -95,16 +82,18 @@ function compareReports(withConstraints, withoutConstraints) {
         (declaration, index, all) => all.findIndex((other) => sameJson(other, declaration)) === index,
       )
       const changed = entry.observations.filter(
-        (o) => o.withConstraint !== o.withoutConstraint || o.unresolvedWithout.length > 0,
+        (o) => o.withoutConstraint !== null && o.withoutConstraint !== o.withConstraint,
       )
+      const changedIn = unique([...changed.map((o) => location(o.project, o.configuration)), ...incomplete]).sort()
       return {
         module: entry.module,
-        removable: changed.length === 0,
+        removable: changedIn.length === 0,
         floors: unique(declarations.map((d) => d.version)).sort(),
         selected: unique(entry.observations.map((o) => o.withConstraint).filter(Boolean)).sort(),
         selectedWithout: unique(entry.observations.map((o) => o.withoutConstraint).filter(Boolean)).sort(),
         declaredIn: unique(declarations.map((d) => location(d.project, d.configuration))).sort(),
-        changedIn: unique(changed.map((o) => location(o.project, o.configuration))).sort(),
+        changedIn,
+        incomplete: incomplete.length > 0,
       }
     })
     .sort((a, b) => a.module.localeCompare(b.module))
@@ -137,6 +126,12 @@ function renderSummary(findings, { configurations }) {
   const lines = ['## Gradle-constraints', '']
   if (findings.length === 0) {
     lines.push('Bygget har ingen constraints på modulene som ble sjekket.')
+  }
+  if (findings.some((f) => f.incomplete)) {
+    lines.push(
+      'Uten constraintene kunne Gradle ikke løse alle configurations. Ingen constraint anbefales fjernet før det er rettet.',
+      '',
+    )
   }
   if (removable.length > 0) {
     lines.push('Gradle velger samme versjon uten disse constraintene. De kan vurderes fjernet.', '', renderRemovable(removable), '')
@@ -178,6 +173,10 @@ async function findIssue({ github, context }) {
 }
 
 async function syncIssue({ github, context, core, findings, configurations }) {
+  if (findings.some((f) => f.incomplete)) {
+    core.warning('Resultatet er ufullstendig, så issuet blir stående som det er.')
+    return
+  }
   const removable = findings.filter((f) => f.removable)
   const existing = await findIssue({ github, context })
   const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
@@ -211,14 +210,20 @@ async function syncIssue({ github, context, core, findings, configurations }) {
   core.info(`Opprettet #${data.number}.`)
 }
 
-async function report({ github, context, core, findingsFile, configurations, updateIssue }) {
+function configurationList(configurations) {
+  return configurations.split(/[\s,]+/).filter(Boolean)
+}
+
+async function summarize({ core, findingsFile, configurations }) {
   const findings = JSON.parse(fs.readFileSync(findingsFile, 'utf8'))
-  const configurationList = configurations.split(/[\s,]+/).filter(Boolean)
-  await core.summary.addRaw(renderSummary(findings, { configurations: configurationList })).write()
+  await core.summary.addRaw(renderSummary(findings, { configurations: configurationList(configurations) })).write()
   for (const finding of findings.filter((f) => f.removable)) {
     core.notice(`${finding.module}: Gradle velger ${versions(finding.selected)} også uten constrainten. Den kan vurderes fjernet.`)
   }
-  if (updateIssue) await syncIssue({ github, context, core, findings, configurations: configurationList })
+}
+
+async function report({ github, context, core, findings, configurations }) {
+  await syncIssue({ github, context, core, findings: JSON.parse(findings), configurations: configurationList(configurations) })
 }
 
 if (require.main === module) {
@@ -240,5 +245,6 @@ module.exports = {
   renderIssueBody,
   renderSummary,
   report,
+  summarize,
   syncIssue,
 }

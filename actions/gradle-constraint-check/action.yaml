@@ -3,6 +3,8 @@ description: >-
   Resolves the Gradle classpaths with and without the constraints on the
   checked modules, and reports the constraints that no longer change which
   version Gradle selects. Never fails because a constraint can be removed.
+  Runs the consumer's Gradle build, so give the job only read permissions and
+  update the issue in a separate job with ./report.
   See docs/gradle-constraint-check.md.
 
 inputs:
@@ -18,10 +20,6 @@ inputs:
     description: "Java version for actions/setup-java."
     required: false
     default: "21"
-  update-issue:
-    description: "Create, update or close the issue 'Gradle-constraints som kan fjernes'. Needs issues: write."
-    required: false
-    default: "false"
 
 outputs:
   removable:
@@ -45,32 +43,27 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
         CONSTRAINT_CHECK_MODULES: ${{ inputs.modules }}
         CONSTRAINT_CHECK_CONFIGURATIONS: ${{ inputs.configurations }}
-        CONSTRAINT_CHECK_WORK_DIR: ${{ runner.temp }}/gradle-constraint-check
+        CONSTRAINT_CHECK_FINDINGS: ${{ runner.temp }}/gradle-constraint-check-findings.json
         ORG_GRADLE_PROJECT_githubUser: x-access-token
         ORG_GRADLE_PROJECT_githubPassword: ${{ github.token }}
       run: |
         "$ACTION_PATH/check.sh"
-        findings="$CONSTRAINT_CHECK_WORK_DIR/findings.json"
         {
-          echo "removable=$(jq '[.[] | select(.removable)] | length' "$findings")"
-          echo "findings=$(jq -c . "$findings")"
+          echo "removable=$(jq '[.[] | select(.removable)] | length' "$CONSTRAINT_CHECK_FINDINGS")"
+          echo "findings=$(jq -c . "$CONSTRAINT_CHECK_FINDINGS")"
         } >> "$GITHUB_OUTPUT"
 
-    - name: Report
+    - name: Write job summary
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       env:
         ACTION_PATH: ${{ github.action_path }}
-        FINDINGS_FILE: ${{ runner.temp }}/gradle-constraint-check/findings.json
+        FINDINGS_FILE: ${{ runner.temp }}/gradle-constraint-check-findings.json
         CONFIGURATIONS: ${{ inputs.configurations }}
-        UPDATE_ISSUE: ${{ inputs.update-issue }}
       with:
         script: |
           const check = require(`${process.env.ACTION_PATH}/constraint-check.js`)
-          await check.report({
-            github,
-            context,
+          await check.summarize({
             core,
             findingsFile: process.env.FINDINGS_FILE,
             configurations: process.env.CONFIGURATIONS,
-            updateIssue: process.env.UPDATE_ISSUE === 'true',
           })

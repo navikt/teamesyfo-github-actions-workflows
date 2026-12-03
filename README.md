@@ -21,7 +21,8 @@ Dette repoet samler reusable workflows og composite actions for Team eSyfo sine 
 | `actions/jar-to-docker`      | Bygger `shadowJar` og bygger Docker-image.                                                                    |
 | `actions/setup-pnpm`         | Setter opp Node.js, `pnpm` og installerer avhengigheter med cache.                                            |
 | `actions/gradle-cached`      | Setter opp Java og Gradle, validerer wrapper og bruker Gradle-cache.                                          |
-| `actions/gradle-constraint-check` | Motoren i `gradle-constraint-check.yaml`. Løser Gradle-classpath med og uten de sjekkede constraintene. |
+| `actions/gradle-constraint-check` | Motoren i `gradle-constraint-check.yaml`. Løser Gradle-classpath med og uten de sjekkede constraintene. Brukes gjennom workflowen, ikke direkte. |
+| `actions/gradle-constraint-check/report` | Oppdaterer issuet fra `gradle-constraint-check.yaml`. Brukes gjennom workflowen, ikke direkte. |
 | `actions/playwright-e2e`     | Installerer Playwright-browsere, kjører E2E-tester og laster opp rapport.                                     |
 | `actions/dependabot-automerge` | Motoren i `dependabot-automerge-v2.yaml`. Brukes gjennom workflowen, ikke direkte.                          |
 | `actions/dependabot-automerge/review` | Ber Copilot om review av Dependabot-PR-er som v2 ikke merger selv. Brukes gjennom workflowen, ikke direkte. |

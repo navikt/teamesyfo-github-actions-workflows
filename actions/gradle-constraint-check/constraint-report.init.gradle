@@ -91,7 +91,8 @@ gradle.allprojects { project ->
 
             def outputDir = new File(outputPath)
             outputDir.mkdirs()
-            def fileName = (project.path == ':' ? 'root' : project.path.substring(1).replace(':', '__')) + '.json'
+            // URL encoding keeps file names unique, also for a subproject named root.
+            def fileName = URLEncoder.encode(project.path, 'UTF-8') + '.json'
             new File(outputDir, fileName).text = JsonOutput.prettyPrint(JsonOutput.toJson(report))
         }
     }

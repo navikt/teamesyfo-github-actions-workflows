@@ -64,6 +64,30 @@ test('a floor on a module that is no longer in the graph is removable', () => {
   assert.deepEqual(findings[0].selected, [])
 })
 
+test('a module that leaves the graph without the constraint counts as unchanged', () => {
+  const findings = compareReports(
+    reports({ ':': { runtimeClasspath: configuration({ selected: { [SNAPPY]: '1.1.10.8' }, constraints: [floor(SNAPPY, '1.1.10.8')] }) } }),
+    reports({ ':': { runtimeClasspath: configuration() } }),
+  )
+  assert.equal(findings[0].removable, true)
+})
+
+test('no floor is removable when another configuration cannot resolve without the constraints', () => {
+  const findings = compareReports(
+    reports({
+      ':': { runtimeClasspath: configuration({ selected: { [LZ4]: '1.15.0' }, constraints: [floor(LZ4, '1.15.0')] }) },
+      ':other': { testRuntimeClasspath: configuration() },
+    }),
+    reports({
+      ':': { runtimeClasspath: configuration({ selected: { [LZ4]: '1.15.0' } }) },
+      ':other': { testRuntimeClasspath: configuration({ unresolved: ['com.example:lib'] }) },
+    }),
+  )
+  assert.equal(findings[0].removable, false)
+  assert.equal(findings[0].incomplete, true)
+  assert.deepEqual(findings[0].changedIn, [':other testRuntimeClasspath'])
+})
+
 test('a floor is needed when the build cannot resolve without the constraints', () => {
   const findings = compareReports(
     reports({ ':': { runtimeClasspath: configuration({ constraints: [floor(SNAPPY, '1.1.10.8')] }) } }),
@@ -149,6 +173,26 @@ test('syncIssue leaves an issue alone when only the run changed', async () => {
     configurations: ['runtimeClasspath'],
   })
   assert.deepEqual(calls.map((c) => c.name), ['list'])
+})
+
+test('syncIssue updates the issue when the list changes', async () => {
+  const { github, calls } = fakeGitHub([{ number: 7, body: `${ISSUE_MARKER}\nold list` }])
+  await syncIssue({ github, context, core, findings: removable, configurations: ['runtimeClasspath'] })
+  assert.deepEqual(calls.map((c) => c.name), ['list', 'update'])
+  assert.equal(calls[1].args.issue_number, 7)
+  assert.match(calls[1].args.body, /at\.yawk\.lz4:lz4-java/)
+})
+
+test('syncIssue leaves the issue alone when the result is incomplete', async () => {
+  const { github, calls } = fakeGitHub([{ number: 7, body: `${ISSUE_MARKER}\nold list` }])
+  await syncIssue({
+    github,
+    context,
+    core: { ...core, warning: () => {} },
+    findings: [{ ...removable[0], removable: false, incomplete: true }],
+    configurations: ['runtimeClasspath'],
+  })
+  assert.deepEqual(calls, [])
 })
 
 test('syncIssue closes the issue when nothing is removable any more', async () => {

@@ -58,14 +58,15 @@ jobs:
         env:
           GRADLE_COMMAND: gradle
           GRADLE_PROJECT_DIR: actions/gradle-constraint-check/test-fixture
-          CONSTRAINT_CHECK_WORK_DIR: ${{ runner.temp }}/gradle-constraint-check
+          CONSTRAINT_CHECK_FINDINGS: ${{ runner.temp }}/gradle-constraint-check-findings.json
           CONSTRAINT_CHECK_MODULES: "at.yawk.lz4:lz4-java org.lz4:lz4-java org.xerial.snappy:snappy-java"
           CONSTRAINT_CHECK_CONFIGURATIONS: "runtimeClasspath testRuntimeClasspath"
         run: |
           actions/gradle-constraint-check/check.sh
-          # The LZ4 floor has no effect and the Snappy floor raises the version.
-          actual="$(jq -c '[.[] | {module, removable}]' "$CONSTRAINT_CHECK_WORK_DIR/findings.json")"
-          expected='[{"module":"at.yawk.lz4:lz4-java","removable":true},{"module":"org.xerial.snappy:snappy-java","removable":false}]'
+          # The LZ4 floor in :root has no effect and the Snappy floor in the
+          # root project raises the version.
+          actual="$(jq -c '[.[] | {module, removable, declaredIn}]' "$CONSTRAINT_CHECK_FINDINGS")"
+          expected='[{"module":"at.yawk.lz4:lz4-java","removable":true,"declaredIn":[":root implementation"]},{"module":"org.xerial.snappy:snappy-java","removable":false,"declaredIn":["implementation"]}]'
           if [[ "$actual" != "$expected" ]]; then
             echo "::error::Expected $expected, got $actual"
             exit 1
