@@ -12,9 +12,8 @@ name: Gradle dependency submission
 #   - Dependencies that resolve without login. The workflow passes no
 #     GitHub Packages credentials.
 #
-# Each call submits one snapshot. Calls with different build-root-directory
-# get different job correlators, so one build's snapshot does not replace the
-# other's.
+# GitHub keeps one snapshot per caller workflow name. A repository with several
+# Gradle builds needs one caller workflow per build, each with its own name.
 
 on:
   workflow_call:
@@ -37,7 +36,6 @@ on:
 permissions: {}
 
 jobs:
-  # Keep the job id: the default job correlator is "<caller workflow>-submit".
   submit:
     name: Submit Gradle dependency graph
     runs-on: ubuntu-latest
@@ -54,34 +52,7 @@ jobs:
           distribution: "temurin"
           java-version: ${{ inputs.java-version }}
 
-      # gradle/actions derives the correlator from the caller's workflow name
-      # and this job id, which is the same for every call in a run. Add the
-      # build root when it is not the repository root. An empty value keeps
-      # the action's default.
-      - name: Derive job correlator
-        id: correlator
-        shell: bash
-        env:
-          BUILD_ROOT_DIRECTORY: ${{ inputs.build-root-directory }}
-        run: |
-          set -euo pipefail
-
-          root="${BUILD_ROOT_DIRECTORY#./}"
-          root="${root%/}"
-          correlator=""
-          if [[ -n "$root" && "$root" != "." ]]; then
-            correlator="$(printf '%s-%s-%s' "$GITHUB_WORKFLOW" "$GITHUB_JOB" "$root" \
-              | tr '/' '-' \
-              | tr -cd 'A-Za-z0-9_ \t-' \
-              | tr -s ' \t' '_' \
-              | tr '[:upper:]' '[:lower:]')"
-          fi
-          echo "Job correlator: ${correlator:-<action default>}"
-          echo "value=$correlator" >> "$GITHUB_OUTPUT"
-
       - uses: gradle/actions/dependency-submission@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
-        env:
-          GITHUB_DEPENDENCY_GRAPH_JOB_CORRELATOR: ${{ steps.correlator.outputs.value }}
         with:
           build-root-directory: ${{ inputs.build-root-directory }}
           validate-wrappers: true
