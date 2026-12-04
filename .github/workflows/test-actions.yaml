@@ -40,6 +40,9 @@ jobs:
       - name: Test CodeQL pull request alerts
         run: node --test .github/scripts/dependency-validation/open-alerts.test.cjs
 
+      - name: Test registry package selection
+        run: ruby .github/scripts/dependency-validation/registry-packages.test.rb
+
       - name: Test the package update workflow
         run: |
           ruby .github/scripts/test-copilot-fix-install.rb

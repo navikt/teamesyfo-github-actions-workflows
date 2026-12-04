@@ -110,16 +110,22 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Installer verifiserte avhengigheter fra betrodd pakkeoppsett
+      - name: Finn låste versjoner av GitHub-pakkene
         if: startsWith(inputs.profile, 'next')
         working-directory: project
         env:
-          NPM_AUTH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ needs.select.outputs.head }}
+        run: bash ../workflow/.github/scripts/dependency-validation/install-pnpm.sh
+      - name: Hent de låste GitHub-pakkene til pnpm-lageret
+        if: startsWith(inputs.profile, 'next')
+        working-directory: ${{ runner.temp }}/validation-packages
+        env:
+          NPM_AUTH_TOKEN: ${{ github.token }}
+          pnpm_config_cache_dir: ${{ runner.temp }}/validation-package-cache
           COREPACK_ENV_FILE: '0'
           COREPACK_DEFAULT_TO_LATEST: '0'
           COREPACK_ENABLE_UNSAFE_CUSTOM_URLS: '0'
-        run: bash ../workflow/.github/scripts/dependency-validation/install-pnpm.sh
+        run: bash "$GITHUB_WORKSPACE/workflow/.github/scripts/dependency-validation/prefetch-pnpm.sh"
       - if: startsWith(inputs.profile, 'gradle')
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
@@ -132,6 +138,7 @@ jobs:
           HEAD_SHA: ${{ needs.select.outputs.head }}
           BASE_SHA: ${{ needs.select.outputs.base }}
           PROFILE: ${{ inputs.profile }}
+          pnpm_config_cache_dir: ${{ runner.temp }}/validation-package-cache
           COREPACK_ENV_FILE: '0'
           COREPACK_DEFAULT_TO_LATEST: '0'
           COREPACK_ENABLE_UNSAFE_CUSTOM_URLS: '0'
@@ -141,6 +148,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$HEAD_SHA"
           case "$PROFILE" in
             next|next-demo)
+              corepack pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
               if [ "$PROFILE" = next ]; then cp nais/envs/.env.dev .env.production; fi
               corepack pnpm exec next typegen
               corepack pnpm exec tsc --noEmit

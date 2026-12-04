@@ -55,6 +55,8 @@ With `ci-start: automatic`, the assessment runs on a draft PR. It records which 
 
 The validator builds and tests that commit, checks code scanning and other GitHub checks, and records any configured runtime smoke test. The report updates the original assessment with the results, commit and run link. An explicit recommendation for review and a successful validation make the PR ready. A failed check, missing evidence or a recommendation for manual follow-up keeps it in draft. A moved head needs a new assessment. Retry a failed validation from its Actions run while the PR still has that head. Use `/copilot-fix` for a fresh assessment.
 
+For pnpm builds, the validator reads exact `@navikt` and `@nais` package versions from the PR lockfile. A separate step fetches those versions from GitHub Packages in a clean directory with the read-only package token. The build then installs the PR's actual lockfile with `--frozen-lockfile` and lifecycle scripts disabled, without the token.
+
 The `next-demo` profile starts the built LPS application on an isolated runner and checks readiness and the form over HTTP. It uses synthetic data and performs no submission to the receiving backend. The demo runs full Biome lint. Its two existing missing-title findings on the unchanged Next.js and Vercel starter SVGs are recorded as baseline findings. A change to either file or another error fails the check. The comment identifies which runtime and deployment checks ran.
 
 ## Setup

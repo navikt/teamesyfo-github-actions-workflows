@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Run in the default-branch checkout. Only reviewed registry configuration
-# and validated manifests are exposed to the read-only packages token.
+# Prepare a clean directory for the registry step, without a token.
 set -euo pipefail
 base=$(git merge-base --all HEAD "$HEAD_SHA")
 [[ "$base" =~ ^[0-9a-f]{40}$ ]]
@@ -18,18 +17,16 @@ git diff --quiet "$base" "$HEAD_SHA" -- . "${ignored[@]}" || {
   echo "::error::Pakkeoppsettet har endret seg. Installasjonen krever manuell kontroll."
   exit 1
 }
-tmp=$(mktemp -d "$RUNNER_TEMP/validation-install.XXXXXX")
-git cat-file blob "$HEAD_SHA:package.json" > "$tmp/manifest"
-GITHUB_OUTPUT="$tmp/selection" node "$tools/package-json.js" package.json "$tmp/manifest" .
-grep -Fqx 'lockfile=pnpm-lock.yaml' "$tmp/selection"
+tmp="$RUNNER_TEMP/validation-packages"
+mkdir "$tmp"
+git cat-file blob "$HEAD_SHA:package.json" > "$RUNNER_TEMP/validation-manifest"
+GITHUB_OUTPUT="$RUNNER_TEMP/validation-selection" node "$tools/package-json.js" package.json "$RUNNER_TEMP/validation-manifest" .
+grep -Fqx 'lockfile=pnpm-lock.yaml' "$RUNNER_TEMP/validation-selection"
 ruby "$tools/check-pnpm-config.rb"
-if ! cmp -s package.json "$tmp/manifest"; then
-  cp "$tmp/manifest" package.json
-  GITHUB_OUTPUT=/dev/null bash "$tools/lockfile.sh" pnpm pnpm-lock.yaml
-fi
-[[ "$(git hash-object --no-filters pnpm-lock.yaml)" = "$(git rev-parse "$HEAD_SHA:pnpm-lock.yaml")" ]] || {
-  echo "::error::Lockfila på PR-committen kunne ikke gjenskapes. Installasjonen er stoppet."
-  exit 1
-}
-corepack pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
-git restore --source="$base" --worktree -- package.json pnpm-lock.yaml
+jq -ec '{private: true, packageManager: (.packageManager | select(startswith("pnpm@")))}' package.json > "$tmp/package.json"
+git cat-file blob "$HEAD_SHA:pnpm-lock.yaml" | ruby "$GITHUB_WORKSPACE/workflow/.github/scripts/dependency-validation/registry-packages.rb" > "$tmp/packages"
+cat > "$tmp/.npmrc" <<'CONFIG'
+@navikt:registry=https://npm.pkg.github.com/
+@nais:registry=https://npm.pkg.github.com/
+//npm.pkg.github.com/:_authToken=${NPM_AUTH_TOKEN}
+CONFIG
