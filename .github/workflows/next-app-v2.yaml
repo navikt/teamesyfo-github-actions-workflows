@@ -16,6 +16,10 @@ on:
         required: false
         type: string
         default: "24.x"
+      deploy-dev:
+        description: "Publish the dev build and deploy it to the shared development environment."
+        type: boolean
+        default: true
       run-e2e-tests:
         description: "Run Playwright E2E tests. Set to true to enable E2E tests."
         required: false
@@ -64,8 +68,8 @@ jobs:
           NPM_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           node-version: ${{ inputs.node-version }}
           enable-next-deployment-id: ${{ inputs.enable-next-deployment-id }}
-          next-server-actions-encryption-key: ${{ secrets.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY }}
-          publish-artifacts: ${{ github.event_name != 'merge_group' && !startsWith(github.ref, 'refs/heads/gh-readonly-queue/') }}
+          next-server-actions-encryption-key: ${{ inputs.deploy-dev && secrets.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY || '' }}
+          publish-artifacts: ${{ inputs.deploy-dev && github.event_name != 'merge_group' && !startsWith(github.ref, 'refs/heads/gh-readonly-queue/') }}
 
   build-demo:
     if: ${{ github.ref_name == 'main' || startsWith(github.ref_name, 'demo') }}
@@ -147,7 +151,7 @@ jobs:
           done
 
   deploy-dev:
-    if: ${{ github.event_name != 'merge_group' && !startsWith(github.ref, 'refs/heads/gh-readonly-queue/') && !startsWith(github.ref_name, 'demo') && github.actor != 'dependabot[bot]' && github.event.pull_request.draft == false }}
+    if: ${{ inputs.deploy-dev && github.event_name != 'merge_group' && !startsWith(github.ref, 'refs/heads/gh-readonly-queue/') && !startsWith(github.ref_name, 'demo') && github.actor != 'dependabot[bot]' && github.event.pull_request.draft == false }}
     name: Deploy to dev
     environment:
       name: development

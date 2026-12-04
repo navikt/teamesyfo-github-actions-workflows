@@ -120,8 +120,8 @@ name: Dependabot automerge
 
 on:
   schedule:
-    # Every 30 minutes on weekdays, 07:00–15:30 in Oslo.
-    - cron: "*/30 7-15 * * 1-5"
+    # Every 30 minutes on weekdays during the overnight merge window in Oslo.
+    - cron: "3,33 2-6 * * 1-5"
       timezone: "Europe/Oslo"
   workflow_dispatch:
 
@@ -151,7 +151,7 @@ jobs:
       exclude-patterns:
         - "navikt/teamesyfo-github-actions-workflows*"
   ```
-- Set `time: "06:00"` and `timezone: Europe/Oslo` in the schedule of every `updates` entry in `dependabot.yml`. CI then finishes before the first run at 07:00, so merges and deploys happen early in the morning and do not compete with your own pull requests in the merge queue. Without `timezone`, Dependabot reads `time` as UTC. Without `time`, it picks a random time.
+- Set an explicit weekday time in `Europe/Oslo` for each package ecosystem in `dependabot.yml`. Nightly consumers stagger these checks between 01:11 and 01:47. The merge queue then picks up eligible patches and minors during the 02–06 hours. Required checks and the existing merge policy still apply. A queue can finish after the last scheduled run.
 - Add `exclude-paths` to the `github-actions` entry in `dependabot.yml`, so Dependabot does not change the compiled [gh-aw](dependabot-copilot-fix.md) lock files:
 
   ```yaml

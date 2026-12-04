@@ -6,9 +6,9 @@
 import-schema:
   ci-start:
     type: choice
-    options: [ready-for-review, empty-commit]
+    options: [ready-for-review, empty-commit, automatic]
     required: true
-    description: Hvordan et menneske starter CI etter agentens push.
+    description: Hvordan konsumentrepoet starter CI etter vurderingen.
 
 permissions:
   actions: read
@@ -220,7 +220,7 @@ network:
     - doc.nais.io
 
 safe-outputs:
-  # GITHUB_TOKEN gjør at pushen ikke starter CI. Et menneske starter CI etter review.
+  # En push med GITHUB_TOKEN må følges opp av konsumentens valgte CI-start.
   github-token: ${{ secrets.GITHUB_TOKEN }}
   needs: [head_guard]
   report-missing-tool: false
@@ -282,12 +282,33 @@ jobs:
     needs: [pre_activation]
     if: needs.pre_activation.outputs.pr_number != ''
     runs-on: ubuntu-latest
-    permissions: {}
+    permissions:
+      pull-requests: write
     outputs:
       head_sha: ${{ needs.pre_activation.outputs.head_sha }}
+      ci_start: ${{ steps.mode.outputs.ci_start }}
     steps:
-      - name: Videreformidle validert head-commit
-        run: 'echo "Validert head: ${{ needs.pre_activation.outputs.head_sha }}"'
+      - name: Velg CI-start
+        id: mode
+        env:
+          CI_START: ${{ github.aw.import-inputs.ci-start }}
+        run: echo "ci_start=$CI_START" >> "$GITHUB_OUTPUT"
+      - name: Sett PR-en til utkast før nattlig vurdering
+        if: steps.mode.outputs.ci_start == 'automatic'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ needs.pre_activation.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.pre_activation.outputs.head_sha }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REF" = "refs/heads/$BASE" ]
+          pr=$(gh api "repos/$REPO/pulls/$NUMBER")
+          jq -e --arg sha "$HEAD_SHA" --arg base "$BASE" '.state == "open" and .head.sha == $sha and
+            .user.login == "dependabot[bot]" and .head.repo.id == .base.repo.id and .base.ref == $base and
+            (.head.ref | startswith("dependabot/"))' <<< "$pr" >/dev/null
+          if ! jq -e .draft <<< "$pr" >/dev/null; then gh pr ready "$NUMBER" --repo "$REPO" --undo; fi
   # Gjør endringene fra begge transportene lesbare før safe_outputs får pushe.
   # Ved en manifestendring må de beskrive nøyaktig samme tre.
   package_guard:
@@ -626,6 +647,7 @@ jobs:
           CI_START: ${{ github.aw.import-inputs.ci-start }}
         run: |
           set -euo pipefail
+          [ "$CI_START" != automatic ] || exit 0
           pr=$(gh pr view "$NUMBER" --repo "$REPO" --json headRefOid,isDraft,state)
           if ! jq -e --arg head "$HEAD_SHA" '.headRefOid == $head and .state == "OPEN"' <<< "$pr" >/dev/null; then
             echo "PR-en er lukket eller har fått en annen head. Hopper over CI-instruksen."
@@ -686,16 +708,127 @@ jobs:
 
           Agenten kan bare fjerne avhengigheter, eller gi avhengigheter som finnes fra før en ny versjon fra registryet. Har PR-en etiketten copilot-fix, blir den ikke tatt igjen automatisk. Bruk \`/copilot-fix <instruks>\` for å prøve på nytt.
           EOF
+  night_validation:
+    needs: [activation, validated, agent, detection, package_guard, package_guard_report, head_guard, safe_outputs, lockfile_push]
+    if: ${{ !cancelled() && needs.agent.result != 'skipped' && needs.validated.outputs.ci_start == 'automatic' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      pull-requests: write
+    steps:
+      - name: Bestill validering av den vurderte commiten
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          NUMBER: ${{ github.event.inputs.pr-number }}
+          INITIAL: ${{ needs.validated.outputs.head_sha }}
+          PUSHED: ${{ needs.safe_outputs.outputs.push_commit_sha }}
+          FINAL: ${{ needs.lockfile_push.outputs.head_sha }}
+          LOCK_RESULT: ${{ needs.lockfile_push.result }}
+          TREE: ${{ needs.package_guard.outputs.tree }}
+          GUARDS_OK: ${{ needs.agent.result == 'success' && needs.detection.result == 'success' && needs.package_guard.result == 'success' && needs.head_guard.result == 'success' && needs.safe_outputs.result == 'success' }}
+          PUSH_REQUESTED: ${{ contains(needs.agent.outputs.output_types, 'push_to_pull_request_branch') }}
+          PUSH_FAILURES: ${{ needs.safe_outputs.outputs.code_push_failure_count }}
+        with:
+          script: |
+            const {owner, repo} = context.repo
+            const {NUMBER, INITIAL, PUSHED, FINAL, TREE, LOCK_RESULT, GUARDS_OK, PUSH_REQUESTED, PUSH_FAILURES} = process.env
+            const run = String(context.runId)
+            const base = context.payload.repository.default_branch
+            if (context.eventName !== 'workflow_dispatch' || context.ref !== 'refs/heads/' + base || !/^[1-9]\d*$/.test(NUMBER)) {
+              throw new Error('Nattlig validering krever et PR-nummer og en kjøring fra default-branchen.')
+            }
+            const issue = {owner, repo, issue_number: Number(NUMBER)}
+            const head = FINAL || PUSHED || INITIAL
+            if (!/^[a-f0-9]{40}$/.test(head) || !/^[a-f0-9]{40}$/.test(INITIAL)) throw new Error('Mangler gyldig head.')
+            async function current() {
+              const {data: pr} = await github.rest.pulls.get({owner, repo, pull_number: issue.issue_number})
+              return pr.state === 'open' && pr.user.login === 'dependabot[bot]' && pr.base.ref === base &&
+                pr.head.repo?.id === pr.base.repo.id && pr.head.ref.startsWith('dependabot/') && pr.head.sha === head
+            }
+            if (!await current()) return core.notice('PR-en er lukket eller har endret head.')
+            const comments = await github.paginate(github.rest.issues.listComments, {...issue, per_page: 100})
+            const own = comments.filter(c => c.user.id === 41898282 && c.user.login === 'github-actions[bot]')
+            function fromRun(c) {
+              const lines = c.body.split('\n').filter(line => line.startsWith('<!-- gh-aw-execution: '))
+              if (lines.length !== 1 || !lines[0].endsWith(' -->')) return false
+              let meta
+              try { meta = JSON.parse(lines[0].slice('<!-- gh-aw-execution: '.length, -4)) } catch { return false }
+              return meta.version === 1 && meta.repository === owner + '/' + repo &&
+                meta.repo_id === String(context.payload.repository.id) && meta.run_id === run &&
+                meta.run_attempt === '1' && meta.aw_workflow_id === 'dependabot-copilot-fix' &&
+                meta.publishing_job?.key === 'safe_outputs' && /^[1-9]\d*$/.test(String(meta.publishing_job.check_run_id))
+            }
+            const analyses = own.filter(fromRun)
+            const proof = GUARDS_OK === 'true' && (!PUSH_FAILURES || PUSH_FAILURES === '0') &&
+              (PUSH_REQUESTED !== 'true' || Boolean(PUSHED)) &&
+              (TREE ? Boolean(PUSHED && FINAL && LOCK_RESULT === 'success') : LOCK_RESULT === 'skipped')
+            if (!proof || analyses.length !== 1) {
+              const marker = '<!-- copilot-fix-uten-analyse ' + run + ' -->'
+              const prior = own.find(c => c.body.split('\n').includes(marker))
+              const reason = proof ? 'Kjøringen publiserte ingen entydig analyse.' : 'En kontroll, push eller klargjøring av lockfila ble ikke bekreftet.'
+              const text = reason + ' PR-en må følges opp manuelt. Start en ny vurdering med `/copilot-fix`. [Se kjøringen](' +
+                process.env.GITHUB_SERVER_URL + '/' + owner + '/' + repo + '/actions/runs/' + run + ').'
+              if (!await current()) return
+              if (analyses.length === 1) {
+                const comment = analyses[0]
+                if (!comment.body.includes(marker)) await github.rest.issues.updateComment({owner, repo, comment_id: comment.id, body: comment.body + '\n\n' + marker + '\n' + text})
+              } else if (!prior) {
+                await github.rest.issues.createComment({...issue, body: marker + '\n' + text})
+              }
+              return
+            }
+            const comment = analyses[0]
+            const lines = comment.body.split('\n')
+            const assessments = lines.filter(line => line.startsWith('**Vurdering:**'))
+            const ready = assessments.length === 1 && assessments[0] === '**Vurdering:** Klar for review etter grønn validering.'
+            const marker = '<!-- dependency-validation ' + run + ' ' + head + ' ' + (ready ? 'ready' : 'manual') + ' -->'
+            const originalHead = '<!-- copilot-fix-head ' + INITIAL + ' -->'
+            const pending = 'Avventer validering av `' + head + '`. [Se bestillingen](' +
+              process.env.GITHUB_SERVER_URL + '/' + owner + '/' + repo + '/actions/runs/' + run + ').'
+            const failed = 'Valideringen kunne ikke bestilles. Kjør de feilede jobbene i [bestillingen](' +
+              process.env.GITHUB_SERVER_URL + '/' + owner + '/' + repo + '/actions/runs/' + run + ') på nytt.'
+            let body = comment.body
+            if (process.env.GITHUB_RUN_ATTEMPT === '1' || !lines.includes(marker)) {
+              // Bare denne jobben skriver bindingen mellom vurderingen og endelig head.
+              body = lines.filter(l => !l.startsWith('<!-- dependency-validation') && !l.startsWith('<!-- /dependency-validation') && !l.startsWith('<!-- copilot-fix-head ')).join('\n').trimEnd()
+              body += '\n\n' + marker + '\n<!-- dependency-validation-pending -->\n' + pending + '\n<!-- /dependency-validation-pending -->\n\n' + originalHead
+            } else {
+              body = body.replace(failed, pending)
+            }
+            if (!await current()) return
+            if (body !== comment.body) await github.rest.issues.updateComment({owner, repo, comment_id: comment.id, body})
+            if (!await current()) return
+            await github.rest.issues.addLabels({...issue, labels: ['copilot-fix']})
+            const workflow_id = 'dependency-validation.yaml'
+            if (Number(process.env.GITHUB_RUN_ATTEMPT) > 1) {
+              const title = 'Avhengighetskontroll #' + NUMBER + ' · ' + head + ' · ' + run
+              const {data: source} = await github.rest.actions.getWorkflowRun({owner, repo, run_id: context.runId})
+              const previous = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                owner, repo, workflow_id, event: 'workflow_dispatch', branch: base, created: '>=' + source.created_at, per_page: 100
+              })
+              if (previous.some(r => r.display_title === title)) return core.notice('Valideringen er allerede bestilt.')
+            }
+            if (!await current()) return
+            try {
+              await github.rest.actions.createWorkflowDispatch({owner, repo, workflow_id, ref: base,
+                inputs: {'pr-number': NUMBER, 'head-sha': head, 'analysis-run': run, 'comment-id': String(comment.id)}})
+            } catch (error) {
+              if ([403, 404, 422].includes(error.status) && await current()) {
+                await github.rest.issues.updateComment({owner, repo, comment_id: comment.id, body: body.replace(pending, failed)})
+              }
+              throw error
+            }
   finalize:
     # Venter på jobbene som kommenterer eller pusher etter agenten.
-    needs: [activation, validated, agent, detection, package_guard, package_guard_report, head_guard, safe_outputs, lockfile_push, ci_instruction]
+    needs: [activation, validated, agent, detection, package_guard, package_guard_report, head_guard, safe_outputs, lockfile_push, ci_instruction, night_validation]
     detection-gate: status-only
     # Agenten kjører bare når pre-activation har validert pr-number. Er
     # kjøringen avbrutt, hopper jobben over. Med always() ville den startet
     # likevel, og !cancelled() på et steg er da sann, så PR-en fikk en
     # reservekommentar og etiketten. En agent som feiler, gir fortsatt
     # reservekommentar og etikett.
-    if: ${{ !cancelled() && needs.agent.result != 'skipped' }}
+    if: ${{ !cancelled() && (needs.agent.result != 'skipped' || (github.run_attempt == '1' && needs.validated.result == 'success')) }}
     runs-on: ubuntu-latest
     permissions:
       actions: write
@@ -717,12 +850,23 @@ jobs:
           VALIDATED_SHA: ${{ needs.validated.outputs.head_sha }}
           PUSHED_SHA: ${{ needs.safe_outputs.outputs.push_commit_sha }}
           FOLLOW_UP_RESULT: ${{ needs.lockfile_push.result }}
+          CI_START: ${{ github.aw.import-inputs.ci-start }}
+          NIGHT_RESULT: ${{ needs.night_validation.result }}
+          AGENT_RESULT: ${{ needs.agent.result }}
           CI_RESULT: ${{ needs.ci_instruction.result }}
           GUARD_RESULT: ${{ needs.package_guard.result }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
+          if [ "$AGENT_RESULT" = skipped ] && [ "$CI_START" != automatic ]; then exit 0; fi
+          if [ "$CI_START" = automatic ]; then
+            # Overleveringen har ferdigstilt kommentaren før valideringen kan oppdatere den.
+            case "$NIGHT_RESULT" in
+              success) echo "labelled=true" >> "$GITHUB_OUTPUT"; exit 0 ;;
+              failure) echo "::error::Overlevering til validering feilet. Kjør de feilede jobbene på nytt."; exit 1 ;;
+            esac
+          fi
           head_is_known() {
             local head
             # set -e gjelder ikke i et ||-uttrykk, så feil må gi exit her.
@@ -766,11 +910,13 @@ jobs:
             else
               summary="Copilot-fix kjørte, men publiserte ingen analyse. Se kjøringen: $RUN_URL"
             fi
+            retry='Fjern etiketten copilot-fix for å prøve på nytt.'
+            if [ "$CI_START" = automatic ]; then retry='Start en ny vurdering av utkastet med `/copilot-fix`.'; fi
             gh pr comment "$NUMBER" --repo "$REPO" --body-file - <<EOF
           $MARKER
           $summary
 
-          Har PR-en etiketten copilot-fix, blir den ikke tatt igjen automatisk. Fjern etiketten for å prøve på nytt.
+          $retry
 
           $HEAD_MARKER
           EOF
@@ -969,6 +1115,19 @@ Kommentaren skal ha disse delene:
 - **Anbefaling:** én linje, for eksempel «Kan merges etter review», «Trenger en
   manuell endring i …» eller «Bør vente fordi …».
 - **Usikkerhet** som reviewer bør se nærmere på.
+
+Ved en major som ikke krever en kodeendring, forklar konkret hvorfor repoet
+kan ta oppgraderingen som den er. Oppgi hvilke berørte API-er eller konfigurasjoner
+du undersøkte, hva som ble testet, og hva et menneske eventuelt må følge opp.
+En manglende test, utilstrekkelig dokumentasjon eller en uavklart risiko skal
+aldri omtales som en bekreftet trygg oppgradering.
+
+Hvis CI-starten er `automatic` (valgt modus: `${{ needs.validated.outputs.ci_start }}`), skal
+kommentaren ha nøyaktig én egen vurderingslinje. Bruk
+`**Vurdering:** Klar for review etter grønn validering.` bare når du har
+gjennomført vurderingen og ikke har åpne vesentlige funn. Ellers skriver du
+`**Vurdering:** Trenger manuell oppfølging.` og oppgir hvorfor. Workflowen
+supplerer kommentaren med resultatet for den endelige commiten.
 
 Ikke skriv hvordan CI startes. Workflowen legger til den instruksen selv når
 pushen er bekreftet.
