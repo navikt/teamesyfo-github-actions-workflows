@@ -12,8 +12,9 @@ The agent replaces the Copilot code review of these pull requests. A review that
 2. A pull request qualifies when CI is red on its head commit, or when the [policy](dependabot-automerge.md#policy) of v2 leaves the update for a human. The selector uses the same `classifyUpdate` as v2. The newest Copilot review of the same update, if any, is passed to the agent as context.
 3. The selector skips a pull request that is a draft, targets another branch, comes from a fork, has commits from others than Dependabot, or changed while the selector read it. It also skips a pull request with the label `copilot-fix`, unless Dependabot has changed the update since the analysis. The workflow marks the analysis comment with the analysed commit (`<!-- copilot-fix-head <sha> -->`), and the selector compares its dependencies and versions with the head, as v2 does for Copilot reviews.
 4. The agent reads the release notes, changelog and migration guide between the two versions, through the GitHub tools for public repositories and `curl` against GitHub and a list of documentation sites, the code, the end of the log of each failed CI job and any Copilot review. It fixes what the update requires, and builds and tests locally. The workflow fetches the logs with `actions: read` before the agent starts, installs npm dependencies with `packages: read` and `--ignore-scripts` when the repository has `pnpm-lock.yaml`, and provides a writable Gradle home and a copy of the JDK truststore, because the sandbox cannot write to `~/.gradle` and cannot read the JDK's `cacerts` link. The repository decides how in the section «Bygg og verifiser».
-5. The agent pushes one commit to the branch. The push stops when the head of the pull request has moved since the selection, when the push changes other files than `src/`, `build.gradle.kts` and `gradle/libs.versions.toml`, or when threat detection finds a problem. The head check runs just before the push, so a commit that arrives between the check and the push is not caught.
-6. The pull request gets the agent's comment: what changed upstream, what affects this repository, what it changed and ran, a recommendation and the uncertainty. After a push, the workflow adds a comment that tells how to start CI. The push uses `GITHUB_TOKEN`, so CI does not start by itself.
+   The agent has the skills of [Grillmester](https://github.com/navikt/grillmester), installed with gh-aw `plugins:`, and loads `aksel`, `nav-platform`, `security-review`, `diagnosing-bugs` or `tdd` when the update touches their area. It does not use the Grillmester agents, which are made for interactive sessions.
+5. Before a push, a separate `general-purpose` subagent reviews the committed diff read-only with the `review` skill, the upstream release notes and any instruction from `/copilot-fix` or a manual `workflow_dispatch` with `pr-number`, and returns a verdict. The agent fixes material findings and asks for one more review. It pushes only after a complete review of the exact commit with the verdict `APPROVED` or `CONCERNS`, every finding marked `material` or `minor`, and no material findings. `CHANGES_REQUIRED`, `MISSING_EVIDENCE`, an unmarked finding, and a missing, failed, incomplete or truncated review count as open findings. The review is advisory: the prompt controls it, and no technical gate stops the push when it is missing or fails. The gates are `allowed-files`, the head check, threat detection and a human who starts CI and merges. The agent pushes one commit to the branch. The push stops when the head of the pull request has moved since the selection, when the push changes other files than `src/`, `build.gradle.kts` and `gradle/libs.versions.toml`, or when threat detection finds a problem. The head check runs just before the push, so a commit that arrives between the check and the push is not caught.
+6. The pull request gets the agent's comment: what changed upstream, what affects this repository, what it changed and ran, the verdict and material findings of the review before the push, a recommendation and the uncertainty. After a push, the workflow adds a comment that tells how to start CI. The push uses `GITHUB_TOKEN`, so CI does not start by itself.
 7. Last, the workflow checks the pull request again and sets the label `copilot-fix`, so the next run skips it. The outcomes are:
    - The head is no longer the validated commit or the agent's push: no label. A later run analyses the new head.
    - The pull request has the agent's comment from this run: the label is set.
@@ -21,9 +22,8 @@ The agent replaces the Copilot code review of these pull requests. A review that
    - A call to GitHub fails: the step fails without the label. A later run can take the pull request again if it still qualifies. If the agent already pushed, the selector skips the pull request, because it has a commit from someone other than Dependabot. Use `/copilot-fix` to run it again.
    - The run is cancelled before `finalize` starts: `finalize` does not run, so it adds no fallback comment, head marker or label. What the run already did stays, for example the agent's comment or push. If the agent pushed, the selector later skips the pull request for the same reason as above. Use `/copilot-fix` to run it again.
    The head is checked before the comment check and again just before the label is set. A commit that arrives in the short window between the last check and the label is not caught.
-8. After a push, the workflow asks Copilot code review to review the agent's diff. A review of the diff needs no upstream sources, so it works also when `github-actions[bot]` requests it.
-9. When the run has set the label, the workflow starts the selector again, so the next pull request in the queue does not wait for the next half hour. Only one run is active at a time per repository. The concurrency group uses `queue: max`, so waiting runs, also a `/copilot-fix` run, wait in order and are not replaced.
-10. v2 does not merge the pull request after the push, because it has a commit that is not from Dependabot. A human must approve it.
+8. When the run has set the label, the workflow starts the selector again, so the next pull request in the queue does not wait for the next half hour. Only one run is active at a time per repository. The concurrency group uses `queue: max`, so waiting runs, also a `/copilot-fix` run, wait in order and are not replaced.
+9. v2 does not merge the pull request after the push, because it has a commit that is not from Dependabot. A human must approve it.
 
 ## /copilot-fix
 
@@ -33,7 +33,7 @@ A team member with write access can comment on a Dependabot pull request:
 /copilot-fix use the types from nav-dekoratoren-moduler and remove the unused import
 ```
 
-The comment starts the selector, which checks the author's access without logging the author's name and that the pull request is from Dependabot, and starts the workflow with the text as an instruction. The pull request qualifies even when the agent has handled it before or it is a draft. The agent follows the instruction within the same rules and file limits, pushes one commit and comments. `/copilot-fix` without text asks for a new analysis. Only new comments count, not edited ones. The organization pays for the run.
+The comment starts the selector, which checks the author's access without logging the author's name and that the pull request is from Dependabot, and starts the workflow with the text as an instruction. The pull request qualifies even when the agent has handled it before or it is a draft. The agent follows the instruction within the same rules and file limits, pushes one commit and comments. `/copilot-fix` without text asks for a new analysis. A manual `workflow_dispatch` can also pass `instruction`, but only together with `pr-number`. Without `pr-number`, the selector picks a pull request and starts the run without the instruction. Only new comments count, not edited ones. The organization pays for the run.
 
 ## Setup
 
@@ -72,7 +72,7 @@ on:
   workflow_dispatch:
     inputs:
       instruction:
-        description: Ekstra instruks fra /copilot-fix. Settes av velgeren.
+        description: Ekstra instruks fra /copilot-fix eller en manuell start. Virker bare sammen med pr-number.
         required: false
         type: string
       pr-number:
@@ -157,3 +157,5 @@ The compiled `.lock.yml` pins the selector and the shared file to commit SHAs. A
 - Every comment in the repository starts a short selector run in its own concurrency group, so it does not wait behind an agent run.
 - GitHub keeps at most 100 waiting runs per concurrency group. Further runs are cancelled.
 - A human can start CI without reading the diff. CI may then deploy the agent's code to dev.
+- The review before the push is advisory. The agent's prompt decides whether to push after it, so a missing or failed review does not stop the push technically. It runs in the same job and with the same model as the agent. It reads the diff and the sources itself, but the agent writes its brief. The workflow does not request a Copilot code review after the push. Such a review gets no upstream sources, so it would repeat a weaker version of the same review.
+- gh-aw `plugins:` is experimental, and the compiler warns about it. The plugin is pinned to the commit in `source.sha` of a Grillmester release, because the release tags point to a commit that holds only `marketplace.json`.
