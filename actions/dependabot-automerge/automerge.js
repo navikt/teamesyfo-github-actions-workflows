@@ -20,6 +20,8 @@ const OSLO_DATE = new Intl.DateTimeFormat('en-CA', {
   month: '2-digit',
   day: '2-digit',
   weekday: 'short',
+  hour: '2-digit',
+  hourCycle: 'h23',
 })
 
 const METADATA_START = '\n---\nupdated-dependencies:\n'
@@ -194,13 +196,13 @@ function summarizeRequiredChecks({ headSha, commit }) {
 }
 
 // Scheduled merges pause on weekends, 1 May, 17 May and 24 December to 1 January.
-function isMergeWindowOpen(date) {
+function isMergeWindowOpen(date, nightly = false) {
   const parts = Object.fromEntries(OSLO_DATE.formatToParts(date).map((part) => [part.type, part.value]))
   if (parts.weekday === 'Sat' || parts.weekday === 'Sun') return false
   const monthDay = `${parts.month}-${parts.day}`
   if (monthDay === '05-01' || monthDay === '05-17') return false
   if (monthDay >= '12-24' || monthDay === '01-01') return false
-  return true
+  return !nightly || (parts.hour >= '02' && parts.hour < '07')
 }
 
 const APPROVER_LOGIN = 'teamesyfo-automerge[bot]'
@@ -234,9 +236,9 @@ function isDependabotPullRequest(pull) {
 
 // Runs with GITHUB_TOKEN and never approves. The output lists each pull request
 // that is ready to merge, bound to the head commit that passed every gate.
-async function findMergeCandidates({ github, context, core, now = new Date() }) {
+async function findMergeCandidates({ github, context, core, now = new Date(), nightly }) {
   const { owner, repo } = context.repo
-  const windowOpen = context.eventName !== 'schedule' || isMergeWindowOpen(now)
+  const windowOpen = context.eventName !== 'schedule' || isMergeWindowOpen(now, nightly)
   if (!windowOpen) core.info('The merge window is closed. This run merges no pull requests.')
 
   // Lists PRs on every base, so it also finds App approvals on retargeted PRs.
@@ -483,7 +485,7 @@ const ENQUEUE_MUTATION = `
 // after a fresh check of every gate. github is GITHUB_TOKEN; appGithub is the
 // App, whose approval counts as the required review. Errors become warnings
 // without a fallback, so a pull request that fails waits for the next run.
-async function approveAndMerge({ github, appGithub, appSlug, context, core, candidates, getTime = () => new Date() }) {
+async function approveAndMerge({ github, appGithub, appSlug, context, core, candidates, getTime = () => new Date(), nightly }) {
   if (`${appSlug}[bot]` !== APPROVER_LOGIN) {
     core.setFailed(`The App token belongs to "${appSlug}", but the workflow expects ${APPROVER_LOGIN}.`)
     return
@@ -493,7 +495,7 @@ async function approveAndMerge({ github, appGithub, appSlug, context, core, cand
     return
   }
   const { owner, repo } = context.repo
-  const canApproveNow = () => context.eventName !== 'schedule' || isMergeWindowOpen(getTime())
+  const windowOpen = () => context.eventName !== 'schedule' || isMergeWindowOpen(getTime(), nightly)
   for (const candidate of candidates) {
     if (!Number.isInteger(candidate?.number) || !SHA.test(candidate?.headSha ?? '')) {
       core.warning(`Skipped an invalid candidate: ${JSON.stringify(candidate)}`)
@@ -501,18 +503,18 @@ async function approveAndMerge({ github, appGithub, appSlug, context, core, cand
     }
     const api = { github, owner, repo, pull_number: candidate.number }
     try {
-      await approveAndMergePullRequest({ api, appGithub, core, headSha: candidate.headSha, canApproveNow })
+      await approveAndMergePullRequest({ api, appGithub, core, headSha: candidate.headSha, windowOpen })
     } catch (error) {
       core.warning(`PR #${candidate.number}: not merged: ${error.message}`)
     }
   }
 }
 
-async function approveAndMergePullRequest({ api, appGithub, core, headSha, canApproveNow }) {
+async function approveAndMergePullRequest({ api, appGithub, core, headSha, windowOpen }) {
   const { owner, repo, pull_number } = api
   const gates = await checkMergeGates({ api, core, expectedHeadSha: headSha })
   if (!gates.ok) throw new Error(gates.reason)
-  if (!canApproveNow()) throw new Error('the merge window is closed')
+  if (!windowOpen()) throw new Error('the merge window is closed')
 
   const approvals = gates.reviews.filter((review) => isAppApproval(review) && review.commit_id === headSha)
   if (approvals.length === 0) {
@@ -529,7 +531,7 @@ async function approveAndMergePullRequest({ api, appGithub, core, headSha, canAp
   }
 
   try {
-    await mergePullRequest({ github: appGithub, core, owner, repo, number: pull_number, headSha })
+    await mergePullRequest({ github: appGithub, core, owner, repo, number: pull_number, headSha, windowOpen })
   } catch (error) {
     for (const approval of approvals) {
       await dismissApproval({ api, core, reviewId: approval.id, message: 'The merge failed after approval.' })
@@ -538,7 +540,7 @@ async function approveAndMergePullRequest({ api, appGithub, core, headSha, canAp
   }
 }
 
-async function mergePullRequest({ github, core, owner, repo, number, headSha }) {
+async function mergePullRequest({ github, core, owner, repo, number, headSha, windowOpen }) {
   const { repository } = await github.graphql(PULL_REQUEST_QUERY, { owner, repo, number })
   const pull = repository.pullRequest
   const blocker =
@@ -558,6 +560,7 @@ async function mergePullRequest({ github, core, owner, repo, number, headSha }) 
   const removal = queueRemovalProblem({ headSha, timelineItems: pull.timelineItems })
   if (removal) throw new Error(removal)
 
+  if (!windowOpen()) throw new Error('the merge window is closed')
   core.info(`PR #${number}: requesting merge queue entry for commit ${headSha} as ${APPROVER_LOGIN}`)
   await github.graphql(ENQUEUE_MUTATION, { pullRequestId: pull.id, expectedHeadOid: headSha })
   core.info(`PR #${number}: added commit ${headSha} to the merge queue`)
