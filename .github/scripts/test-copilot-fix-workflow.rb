@@ -156,7 +156,7 @@ class LockfileWorkflowTest < Minitest::Test
   # the same offline resolver that will later check its byte-for-byte result.
   def prepare_guard_fixture
     tools_root = File.expand_path("../..", __dir__)
-    File.symlink(tools_root, File.join(@tmp, "copilot-fix-tools"))
+    File.symlink(File.join(tools_root, "actions/dependabot-automerge/copilot-fix"), File.join(@tmp, "copilot-fix-tools"))
     @env.merge!("GITHUB_WORKSPACE" => @tmp, "npm_config_offline" => "true",
                 "npm_config_cache" => File.join(@tmp, "npm-cache"), "npm_config_userconfig" => "/dev/null")
     git("checkout", "--quiet", "--detach", @default_sha)

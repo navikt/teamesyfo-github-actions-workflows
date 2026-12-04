@@ -63,10 +63,19 @@ pre-agent-steps:
   # feilet jobb på den validerte commiten legges i /tmp/gh-aw/agent/ci-logs.
   # Pakker fra GitHub Packages krever token, og sandkassen har ikke token.
   # Avhengighetene installeres derfor her, uten install-skript.
+  - name: Hent installasjonsverktøy fra velgeren
+    id: install_tools
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.pre_activation.outputs.tools_artifact != '' && hashFiles('pnpm-lock.yaml', 'package-lock.json') != ''
+    continue-on-error: true
+    uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+    with:
+      artifact-ids: ${{ needs.pre_activation.outputs.tools_artifact }}
+      merge-multiple: true
+      path: ${{ runner.temp }}/copilot-fix-tools
   - name: Installer avhengigheter fra betrodd pakkeoppsett
+    if: steps.install_tools.outcome == 'success'
     env:
       NPM_AUTH_TOKEN: ${{ github.token }}
-      SOURCE_SHA: ${{ needs.pre_activation.outputs.source_sha }}
       HEAD_SHA: ${{ needs.pre_activation.outputs.head_sha }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       COREPACK_ENV_FILE: "0"
@@ -80,7 +89,7 @@ pre-agent-steps:
       [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ] && [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ] \
         || skip "Kjøringen har ikke konsumentens default-branch som utgangspunkt."
       [ -f pnpm-lock.yaml ] || [ -f package-lock.json ] || exit 0
-      [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || skip "En pinnet commit mangler."
+      [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || skip "Validert PR-commit mangler."
       # gh-aw henter PR-branchene med --depth=1. Ved grunne refs gir GitHub
       # felles stamfar av de to faste SHA-ene, også når default-branchen har flyttet seg.
       base=$(git merge-base --all "$GITHUB_SHA" "$HEAD_SHA" || true)
@@ -109,12 +118,9 @@ pre-agent-steps:
       git diff --quiet HEAD "$HEAD_SHA" -- . "${excluded[@]}" || skip "Repooppsettet avviker fra default-branchen."
       [ ! -e node_modules ] && [ ! -L node_modules ] || skip "Arbeidskatalogen har allerede node_modules."
       tmp=$(mktemp -d "$RUNNER_TEMP/dependency-install.XXXXXX")
-      for file in package-json.js lockfile.sh check-pnpm-config.rb; do
-        curl -fsSL "https://raw.githubusercontent.com/navikt/teamesyfo-github-actions-workflows/$SOURCE_SHA/actions/dependabot-automerge/copilot-fix/$file" \
-          -o "$tmp/$file" || skip "Kunne ikke hente pinnet installasjonskontroll."
-      done
+      tools=$RUNNER_TEMP/copilot-fix-tools
       git cat-file blob "$HEAD_SHA:package.json" > "$tmp/manifest"
-      GITHUB_OUTPUT="$tmp/selection" node "$tmp/package-json.js" package.json "$tmp/manifest" . \
+      GITHUB_OUTPUT="$tmp/selection" node "$tools/package-json.js" package.json "$tmp/manifest" . \
         || skip "Manifestendringen støttes ikke."
       grep -Fqx "lockfile=$lock" "$tmp/selection" || skip "Repoet må ha én støttet lockfil."
       # Gjenopprett de to versjonerte filene også ved registerfeil. Hold en
@@ -127,12 +133,12 @@ pre-agent-steps:
       trap restore EXIT
       if ! cmp -s package.json "$tmp/manifest"; then
         cat "$tmp/manifest" > package.json
-        GITHUB_OUTPUT=/dev/null bash "$tmp/lockfile.sh" "$tool" "$lock" || skip "Kunne ikke gjenskape lockfila."
+        GITHUB_OUTPUT=/dev/null bash "$tools/lockfile.sh" "$tool" "$lock" || skip "Kunne ikke gjenskape lockfila."
       fi
       [ "$(git hash-object --no-filters -- "$lock")" = "$(git rev-parse "$HEAD_SHA:$lock")" ] \
         || skip "Lockfila avviker fra det betrodde pakkeoppsettet."
       if [ "$tool" = pnpm ]; then
-        ruby "$tmp/check-pnpm-config.rb" || skip "pnpm-oppsettet støttes ikke."
+        ruby "$tools/check-pnpm-config.rb" || skip "pnpm-oppsettet støttes ikke."
         corepack pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile || skip "pnpm-installasjonen feilet."
       else
         npm ci --ignore-scripts --no-audit --no-fund || skip "npm-installasjonen feilet."
@@ -256,6 +262,7 @@ jobs:
       trigger: ${{ steps.select.outputs.trigger }}
       review_id: ${{ steps.select.outputs.review_id }}
       source_sha: ${{ steps.select.outputs.source_sha }}
+      tools_artifact: ${{ steps.select.outputs.tools_artifact }}
   # En ny kjøring av feilede jobber gjenbruker aktiveringen fra første forsøk.
   # De betalte jobbene kjører derfor bare i første forsøk.
   agent:
@@ -376,19 +383,18 @@ jobs:
         if: steps.apply.outputs.tree != ''
         env:
           SOURCE_SHA: ${{ needs.pre_activation.outputs.source_sha }}
+          ARTIFACT_ID: ${{ needs.pre_activation.outputs.tools_artifact }}
         run: |
-          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] && exit 0
-          echo "reason=velgeren må være pinnet til en full commit-SHA" >> "$GITHUB_OUTPUT"
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] && exit 0
+          echo "reason=velgeren må levere kontrollskriptene fra en pinnet commit" >> "$GITHUB_OUTPUT"
           exit 1
-      - name: Sjekk ut kontrollen fra velgerens commit
+      - name: Hent kontrollskriptene fra den pinnede velgeren
         if: steps.apply.outputs.tree != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          repository: navikt/teamesyfo-github-actions-workflows
-          ref: ${{ needs.pre_activation.outputs.source_sha }}
-          path: copilot-fix-tools
-          sparse-checkout: actions/dependabot-automerge/copilot-fix
-          persist-credentials: false
+          artifact-ids: ${{ needs.pre_activation.outputs.tools_artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/copilot-fix-tools
       - name: Kontroller manifestene mot en betrodd baseline
         id: check
         if: steps.apply.outputs.tree != ''
@@ -407,7 +413,7 @@ jobs:
           git worktree add --quiet --detach "$clean" "$base" || {
             echo "reason=kunne ikke klargjøre arbeidstreet fra felles stamfar" >> "$GITHUB_OUTPUT"; exit 1
           }
-          check=../copilot-fix-tools/actions/dependabot-automerge/copilot-fix/package-json.js
+          check="$RUNNER_TEMP/copilot-fix-tools/package-json.js"
           # Ingen konfigurasjon fra PR-en er sjekket ut. Kontroller både
           # Dependabots endring og agentens endring før pakkebehandleren får token.
           node "$check" "$clean/package.json" "$RUNNER_TEMP/copilot-fix-base.json" "$clean"
@@ -453,7 +459,7 @@ jobs:
           VALIDATED_BLOB: ${{ steps.inputs.outputs.validated_blob }}
         run: |
           set -euo pipefail
-          prepare="$GITHUB_WORKSPACE/copilot-fix-tools/actions/dependabot-automerge/copilot-fix/lockfile.sh"
+          prepare="$RUNNER_TEMP/copilot-fix-tools/lockfile.sh"
           cd "$RUNNER_TEMP/copilot-fix-baseline"
           # Les aldri PR-ens lockfil inn i pakkebehandleren. Bevis at
           # Dependabots oppdatering kan gjenskapes med den betrodde lockfila.

@@ -9,7 +9,9 @@ require "yaml"
 class AgentInstallTest < Minitest::Test
   shared = File.expand_path("../workflows/shared/dependabot-copilot-fix.md", __dir__)
   steps = YAML.safe_load(File.read(shared).split(/^---\s*$/, 3).fetch(1)).fetch("pre-agent-steps")
-  INSTALL = steps.find { |step| step.fetch("env", {}).key?("NPM_AUTH_TOKEN") }.fetch("run")
+  DOWNLOAD = steps.find { |step| step["id"] == "install_tools" }
+  INSTALL_STEP = steps.find { |step| step.fetch("env", {}).key?("NPM_AUTH_TOKEN") }
+  INSTALL = INSTALL_STEP.fetch("run")
   CHECKOUT = steps.find { |step| step.fetch("run", "").include?('git checkout -B "$HEAD_REF" "$HEAD_SHA"') }.fetch("run")
 
   def setup
@@ -18,7 +20,7 @@ class AgentInstallTest < Minitest::Test
     bin = File.join(@root, "bin")
     FileUtils.mkdir_p([@repo, bin])
     @env = { "PATH" => "#{bin}:#{ENV.fetch('PATH')}", "RUNNER_TEMP" => @root, "DEFAULT_BRANCH" => "main",
-             "SOURCE_SHA" => "a" * 40, "GITHUB_REF" => "refs/heads/main", "HEAD_REF" => "dependabot/fixture",
+             "GITHUB_REF" => "refs/heads/main", "HEAD_REF" => "dependabot/fixture",
              "GIT_CONFIG_GLOBAL" => "/dev/null", "GIT_CONFIG_NOSYSTEM" => "1" }
     %w[curl gh corepack npm].each do |name|
       file = File.join(bin, name)
@@ -53,6 +55,28 @@ class AgentInstallTest < Minitest::Test
 
   def git(*args)
     command("git", *args)
+  end
+
+  def test_installs_using_the_selectors_artifact
+    assert_equal "${{ needs.pre_activation.outputs.tools_artifact }}", DOWNLOAD.fetch("with").fetch("artifact-ids")
+    assert_equal "${{ runner.temp }}/copilot-fix-tools", DOWNLOAD.fetch("with").fetch("path")
+    assert_equal true, DOWNLOAD.fetch("with").fetch("merge-multiple")
+    assert_includes DOWNLOAD.fetch("if"), "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+    assert_includes DOWNLOAD.fetch("if"), "needs.pre_activation.outputs.tools_artifact != ''"
+    assert_equal "steps.install_tools.outcome == 'success'", INSTALL_STEP.fetch("if")
+
+    @env["HEAD_SHA"] = @env.fetch("GITHUB_SHA")
+    source = File.expand_path("../../actions/dependabot-automerge/copilot-fix", __dir__)
+    staged = File.join(@root, "copilot-fix-tools")
+    FileUtils.mkdir_p(staged)
+    %w[package-json.js lockfile.sh check-pnpm-config.rb].each { |file| FileUtils.cp(File.join(source, file), staged) }
+    npm = File.join(@root, "bin", "npm")
+    File.write(npm, <<~'SH')
+      #!/bin/sh
+      printf '%s' "$*" > "$RUNNER_TEMP/calls"
+    SH
+    refute_includes command("bash", "-c", INSTALL), "::warning::"
+    assert_equal "ci --ignore-scripts --no-audit --no-fund", File.read(File.join(@root, "calls"))
   end
 
   def test_skips_registry_install_on_pr_configuration_change
