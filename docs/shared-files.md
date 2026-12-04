@@ -41,6 +41,7 @@ Et arkivert repo som fortsatt står i manifestet, får sjekken til å feile. Fje
 - I alle andre tilfeller melder den repoet som feilet og rører ingenting. Da må noen rydde opp i branchen manuelt.
 - Den force-pusher aldri. Hver commit lages på den tippen den har sjekket, og GitHub avviser oppdateringen hvis noen har pushet i mellomtiden. GitHub åpner en PR fra branchen, ikke fra en commit. Peker ikke den nye PR-en på commiten som utrullingen laget, lukker utrullingen den igjen og melder repoet som feilet.
 - Den viser ikke PR-numre eller andre detaljer fra repoene, bare en fast status per repo.
+- Feiler den etter at branchen er skrevet, for eksempel når PR-en ikke kan åpnes eller lukkes, kan branchen `shared-files/dependency-updates-instructions` ha en ny commit eller ha fått en PR. Før neste kjøring må noen sjekke branchen og åpne PR-er fra den i repoet: lukk en PR som ikke bare endrer `dependency-updates.instructions.md`, og slett branchen hvis den har commits som ikke er utrullingens. Ellers melder neste kjøring repoet som feilet igjen.
 - Den merger aldri, og den retter ikke de andre reglene.
 
 Slik endrer du malen:

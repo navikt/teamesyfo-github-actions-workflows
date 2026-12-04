@@ -40,8 +40,9 @@ module SharedFiles
   # it is shown only for public repositories.
   Violation = Struct.new(:rule, :message)
 
-  # The default branch and the files of one repository that the checks need.
-  Snapshot = Struct.new(:branch, :files, :public)
+  # The default branch, the commit it pointed to when it was read, and the
+  # files at that commit that the checks need.
+  Snapshot = Struct.new(:branch, :sha, :files, :public)
 
   module_function
 
@@ -157,8 +158,11 @@ module SharedFiles
     value = data.is_a?(Hash) ? data["applyTo"] : nil
     return [Violation.new("apply-to", "#{code(path)} mangler `applyTo`.")] unless value.is_a?(String) && !value.strip.empty?
 
-    invalid = value.split(",", -1).map(&:strip).select do |glob|
-      glob.empty? || glob.include?("\\") || glob.split("/").any? { |segment| segment.start_with?("_.") }
+    invalid = split_top_level(value).map(&:strip).reject do |glob|
+      alternatives = expand_braces(glob)
+      alternatives && alternatives.none? do |alternative|
+        alternative.empty? || alternative.include?("\\") || alternative.split("/").any? { |segment| segment.start_with?("_.") }
+      end
     end
     return [] if invalid.empty?
 
@@ -166,6 +170,42 @@ module SharedFiles
     [Violation.new("apply-to", "#{code(path)}: ugyldige globber i `applyTo`: #{globs}.")]
   rescue Psych::Exception
     [Violation.new("apply-to", "#{code(path)}: frontmatter kan ikke leses som YAML.")]
+  end
+
+  # Splits a list of globs on the commas that are not inside braces.
+  def split_top_level(value)
+    parts = [+""]
+    depth = 0
+    value.each_char do |char|
+      depth += 1 if char == "{"
+      depth -= 1 if char == "}"
+      if char == "," && depth.zero?
+        parts << +""
+      else
+        parts.last << char
+      end
+    end
+    parts
+  end
+
+  # Returns every alternative of a glob with braces, for example a/b and a/c
+  # for a/{b,c}, or nil when the braces do not match.
+  def expand_braces(glob)
+    open = glob.index("{")
+    return glob.include?("}") ? nil : [glob] unless open
+
+    depth = 0
+    close = (open...glob.length).find do |index|
+      depth += 1 if glob[index] == "{"
+      depth -= 1 if glob[index] == "}"
+      depth.zero?
+    end
+    return nil unless close
+
+    expanded = split_top_level(glob[(open + 1)...close]).flat_map do |choice|
+      expand_braces(glob[0...open] + choice + glob[(close + 1)..-1])
+    end
+    expanded.include?(nil) ? nil : expanded
   end
 
   def repositories
@@ -216,13 +256,15 @@ module SharedFiles
     raise Error, "repoet er arkivert; fjern det fra #{MANIFEST}" if info["archived"]
 
     branch = info.fetch("default_branch")
-    tree = github.get("#{repo}/git/trees/#{escape(branch)}?recursive=1")
+    ref = github.get("#{repo}/git/ref/heads/#{escape(branch)}")
+    sha = hash_dig(ref, "object", "sha") or raise Error, "fant ikke default-branchen"
+    tree = github.get("#{repo}/git/trees/#{sha}?recursive=1")
     raise Error, "fant ikke default-branchen" unless tree
     raise Error, "fillisten er for stor" if tree["truncated"]
 
     blobs = tree.fetch("tree").select { |entry| entry["type"] == "blob" && wanted?(entry["path"]) }
     files = blobs.map { |entry| [entry["path"], decode(github.get("#{repo}/git/blobs/#{entry['sha']}"))] }.to_h
-    Snapshot.new(branch, files, info["visibility"] == "public" && info["private"] == false)
+    Snapshot.new(branch, sha, files, info["visibility"] == "public" && info["private"] == false)
   end
 
   # Opens or updates one pull request per repository that replaces the managed
@@ -247,10 +289,8 @@ module SharedFiles
       pull = Array(@github.get("#{repo}/pulls?state=open&head=#{OWNER}:#{SharedFiles.escape(ROLLOUT_BRANCH)}")).first
       return update_pull(repo, name, pull, snapshot.branch, apply) if pull
 
-      base = @github.get("#{repo}/git/ref/heads/#{SharedFiles.escape(snapshot.branch)}")
-      raise Error, "fant ikke default-branchen" unless base
-
-      base_sha = base.fetch("object").fetch("sha")
+      # The commit is built on the commit whose files were checked.
+      base_sha = snapshot.sha
       existing = @github.get("#{repo}/git/ref/heads/#{ROLLOUT_BRANCH}")
       # A leftover branch is reused only when the default branch contains all
       # of it, so moving it forward loses nothing.
@@ -274,7 +314,11 @@ module SharedFiles
       # someone pushed after the ref was written, the pull request contains
       # commits that were never checked, so it is closed again.
       if SharedFiles.hash_dig(created, "head", "sha") != commit
-        @github.write("PATCH", "#{repo}/pulls/#{created.fetch('number')}", "state" => "closed")
+        begin
+          @github.write("PATCH", "#{repo}/pulls/#{created.fetch('number')}", "state" => "closed")
+        rescue Error
+          raise Error, "branchen #{ROLLOUT_BRANCH} endret seg mens PR-en ble åpnet, og PR-en kunne ikke lukkes. Lukk den manuelt."
+        end
         raise Error, "branchen #{ROLLOUT_BRANCH} endret seg mens PR-en ble åpnet, så PR-en er lukket. Rydd opp manuelt."
       end
       "åpnet PR"
@@ -418,7 +462,10 @@ module SharedFiles
 
   def rollout(github, names, apply:, app_login:)
     sha = ENV["GITHUB_SHA"].to_s
-    sha = `git -C #{ROOT} rev-parse HEAD`.strip if sha.empty?
+    if sha.empty?
+      sha = IO.popen(["git", "-C", ROOT, "rev-parse", "HEAD"], &:read).strip
+      raise Error, "fant ikke commit for kilden" unless $?.success? && sha.match?(/\A\h{40}\z/)
+    end
     rollout = Rollout.new(github, template: template, source: "#{SELF}@#{sha}", app_login: app_login)
     failed = false
     lines = ["## Utrulling av #{File.basename(TARGET)}#{apply ? '' : ' (tørrkjøring)'}", ""]

@@ -9,7 +9,7 @@ require_relative "shared-files"
 # descends from the current tip of the branch. ancestors maps a commit to its
 # older ancestors.
 class FakeGitHub
-  attr_reader :writes, :refs
+  attr_reader :writes, :refs, :responses
 
   def initialize(responses, refs: {}, ancestors: {})
     @responses = responses
@@ -27,6 +27,11 @@ class FakeGitHub
     @after_write = block
   end
 
+  # The block decides which writes fail, as GitHub would with an error.
+  def fail_write(&block)
+    @fail_write = block
+  end
+
   def get(path)
     response = @responses.fetch(path) { nil }
     @after_get&.call(path)
@@ -34,6 +39,8 @@ class FakeGitHub
   end
 
   def write(method, path, body)
+    raise SharedFiles::Error, "GitHub #{method}: HTTP 500" if @fail_write&.call(method, path)
+
     response = { "sha" => "new#{@writes.length + 1}" }
     @parents[response["sha"]] = body["parents"] if path.end_with?("/git/commits")
     if path.end_with?("/git/refs")
@@ -61,13 +68,15 @@ def blob(content)
   { "content" => [content].pack("m"), "encoding" => "base64" }
 end
 
-# GET responses for a repository whose default branch main has these files.
+# GET responses for a repository whose default branch main is at abc123 and
+# has these files.
 def repository_responses(name, files, visibility: "public")
   repo = "/repos/navikt/#{name}"
   responses = {
     repo => { "default_branch" => "main", "archived" => false, "visibility" => visibility,
               "private" => visibility == "private" },
-    "#{repo}/git/trees/main?recursive=1" => {
+    "#{repo}/git/ref/heads/main" => { "object" => { "sha" => "abc123" } },
+    "#{repo}/git/trees/abc123?recursive=1" => {
       "tree" => files.keys.each_with_index.map { |path, i| { "path" => path, "type" => "blob", "sha" => "#{name}-#{i}" } },
       "truncated" => false,
     },
@@ -157,6 +166,9 @@ class SharedFilesViolationsTest < Minitest::Test
     cases = {
       "valid" => [file.call(%(applyTo: "**/*.kt,src/**/*.{ts,tsx}"\n)), []],
       "rewritten by biome" => [file.call(%(applyTo: "**/*.kt,**/_.gradle.kts"\n)), invalid.call("`**/_.gradle.kts`")],
+      "braces" => [file.call(%(applyTo: "src/{a,b/{c,d}}/*.kt"\n)), []],
+      "rewritten inside braces" => [file.call(%(applyTo: "**/*.kt,src/{_.ts,*.tsx}"\n)), invalid.call("`src/{_.ts,*.tsx}`")],
+      "unbalanced braces" => [file.call(%(applyTo: "src/{a,b"\n)), invalid.call("`src/{a,b`")],
       "escaped" => [file.call(%(applyTo: "**/\\\\*.kt"\n)), invalid.call("`**/\\u005c*.kt`")],
       "trailing comma" => [file.call(%(applyTo: "**/*.kt,"\n)), invalid.call("(tom)")],
       "only commas" => [file.call(%(applyTo: ",,"\n)), invalid.call("(tom)")],
@@ -253,7 +265,6 @@ class SharedFilesRolloutTest < Minitest::Test
     files[TARGET] = target_content if target_content
     responses = repository_responses("example", files).merge(
       PULLS => pull ? [pull] : [],
-      "#{REPO}/git/ref/heads/main" => { "object" => { "sha" => "abc123" } },
       "#{REPO}/git/commits/abc123" => { "tree" => { "sha" => "tree-abc123" } },
       "#{REPO}/git/commits/p1" => { "tree" => { "sha" => "tree-p1" } },
     )
@@ -342,6 +353,24 @@ class SharedFilesRolloutTest < Minitest::Test
     error = assert_raises(SharedFiles::Error) { rollout(github) }
     assert_match(/PR-en er lukket/, error.message)
     assert_equal ["PATCH", "#{REPO}/pulls/9", { "state" => "closed" }], github.writes.last
+  end
+
+  def test_a_pull_request_that_cannot_be_closed_is_reported
+    github = repository("# Old\n")
+    github.after_write { |method, path| github.refs[BRANCH] = "intruder" if method == "POST" && path.end_with?("/git/refs") }
+    github.fail_write { |method, path| method == "PATCH" && path.include?("/pulls/") }
+    error = assert_raises(SharedFiles::Error) { rollout(github) }
+    assert_match(/kunne ikke lukkes/, error.message)
+    refute_match(/9/, error.message)
+  end
+
+  def test_the_commit_is_built_on_the_checked_default_branch
+    github = repository("# Old\n")
+    github.after_get do |path|
+      github.responses["#{REPO}/git/ref/heads/main"] = { "object" => { "sha" => "zzz" } } if path.include?("/git/trees/")
+    end
+    assert_equal "åpnet PR", rollout(github)
+    assert_equal ["abc123"], github.writes[1].last.fetch("parents")
   end
 
   def test_changes_that_the_rollout_did_not_make_are_never_touched
