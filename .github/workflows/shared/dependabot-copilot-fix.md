@@ -219,6 +219,7 @@ jobs:
   package_guard:
     needs: [pre_activation, activation, agent, detection]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -328,6 +329,7 @@ jobs:
     needs: [pre_activation, activation, safe_outputs]
     if: ${{ !cancelled() && needs.safe_outputs.outputs.push_commit_sha != '' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       packages: read
@@ -456,6 +458,7 @@ jobs:
     needs: [pre_activation, activation, safe_outputs, lockfile]
     if: ${{ !cancelled() && (needs.lockfile.outputs.status == 'lockfile' || needs.lockfile.outputs.status == 'rejected') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     outputs:
