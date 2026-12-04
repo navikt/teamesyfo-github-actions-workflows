@@ -57,6 +57,8 @@ The validator builds and tests that commit, checks code scanning and other GitHu
 
 For pnpm builds, the validator reads exact `@navikt` and `@nais` package versions from the PR lockfile. A separate step fetches those versions from GitHub Packages in a clean directory with the read-only package token. The build then installs the PR's actual lockfile with `--frozen-lockfile` and lifecycle scripts disabled, without the token.
 
+The prefetch step also saves publication dates in pnpm 11's metadata cache so the frozen install can enforce the repository's `minimumReleaseAge`. When upgrading pnpm to a new major, verify with an empty store and metadata cache that a mature private package installs and that pnpm rejects a version younger than the configured age.
+
 The `next-demo` profile starts the built LPS application on an isolated runner and checks readiness and the form over HTTP. It uses synthetic data and performs no submission to the receiving backend. The demo runs full Biome lint. Its two existing missing-title findings on the unchanged Next.js and Vercel starter SVGs are recorded as baseline findings. A change to either file or another error fails the check. The comment identifies which runtime and deployment checks ran.
 
 ## Setup
