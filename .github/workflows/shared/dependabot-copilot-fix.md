@@ -387,7 +387,7 @@ det ingenting å rette, er analysen i kommentaren resultatet.
 ## Instruks fra teamet
 
 Er feltet under ikke tomt, har et teammedlem med skrivetilgang bedt om denne
-kjøringen med `/copilot-fix`. Følg instruksen innenfor reglene under, også om
+kjøringen med `/copilot-fix` eller ved å starte workflowen manuelt. Følg instruksen innenfor reglene under, også om
 den gjelder noe annet enn selve oppdateringen. Kan du ikke følge den, forklar
 hvorfor i kommentaren.
 
@@ -554,8 +554,8 @@ Les diffen og filene.
 
 ### Instruks fra teamet
 
-Står det tekst i feltet under, kommer den fra et teammedlem med skrivetilgang
-gjennom `/copilot-fix`. Den er en del av kravet. Står det ingenting, finnes
+Står det tekst i feltet under, kommer den fra et teammedlem med skrivetilgang,
+gjennom `/copilot-fix` eller en manuell start av workflowen. Den er en del av kravet. Står det ingenting, finnes
 ingen instruks.
 
 > ${{ github.event.inputs.instruction }}
