@@ -33,11 +33,11 @@ Et arkivert repo som fortsatt står i manifestet, får sjekken til å feile. Fje
 
 [`shared-files-rollout.yaml`](../.github/workflows/shared-files-rollout.yaml) kjører bare når noen starter den manuelt på default-branchen.
 
-- Uten `apply` viser den bare hva den ville gjort. Da bruker den lese-appen, eller `GITHUB_TOKEN` når lese-appen ikke er satt opp.
+- Uten `apply` viser den bare hva den ville gjort. Da bruker den lese-appen, eller `GITHUB_TOKEN` når lese-appen ikke er satt opp. Repovariabelen `SHARED_FILES_ROLLOUT_APP_SLUG` må være satt også da, fordi den sier hvilke PR-er som er utrullingens.
 - Med `apply` åpner eller oppdaterer den PR-er med skrive-appen. Bare en kjøring med `apply` får miljøet med nøkkelen til den.
 - `repositories` begrenser kjøringen til noen av repoene i manifestet, adskilt med komma. Tom betyr alle. Et navn som ikke står i manifestet, eller en verdi med bare skilletegn, stopper jobben før den lager et token.
 - For hvert repo der filen avviker eller mangler, åpner den én PR fra branchen `shared-files/dependency-updates-instructions` mot default-branchen. PR-en endrer bare `dependency-updates.instructions.md`.
-- Finnes det en åpen PR fra branchen, legger den en ny commit på den, eller lar den være når den allerede har malen. Den gjenbruker bare en PR som appen har åpnet mot default-branchen, og som totalt bare endrer `dependency-updates.instructions.md`. En PR som døper om en annen fil til denne, godtas ikke.
+- Finnes det en åpen PR fra branchen, legger den en ny commit på den, eller lar den være når den allerede har malen. Den gjenbruker bare en PR som appen har åpnet mot default-branchen, og som totalt bare endrer `dependency-updates.instructions.md`. En PR som døper om en annen fil til denne, godtas ikke. Det gjør heller ikke flere åpne PR-er fra branchen, eller en PR der malstien er en symlenke eller mappe.
 - Finnes branchen uten åpen PR, flytter den branchen fram bare når default-branchen allerede inneholder alle commitene på den, for eksempel etter en merge.
 - I alle andre tilfeller melder den repoet som feilet og rører ingenting. Da må noen rydde opp i branchen manuelt.
 - Den force-pusher aldri. Hver commit lages på den tippen den har sjekket. Før branchen flyttes, sjekker den at commiten bare endrer `dependency-updates.instructions.md`. GitHub avviser oppdateringen hvis noen har pushet i mellomtiden. GitHub åpner en PR fra branchen, ikke fra en commit. Peker ikke den nye PR-en på commiten som utrullingen laget, lukker utrullingen den igjen og melder repoet som feilet.
@@ -48,7 +48,7 @@ Et arkivert repo som fortsatt står i manifestet, får sjekken til å feile. Fje
 
 En feil etter at branchen er skrevet kan etterlate branchen `shared-files/dependency-updates-instructions` med en ny commit, og kanskje en åpen eller lukket PR. Det kan for eksempel skje når PR-en ikke kan åpnes eller lukkes. Neste kjøring melder repoet som feilet igjen til dette er ryddet:
 
-1. Er det en åpen PR fra branchen som ikke bare endrer `dependency-updates.instructions.md`, lukker du den.
+1. Lukk åpne PR-er fra branchen som utrullingen ikke kan bruke: PR-er som en annen enn skrive-appen har åpnet, PR-er mot en annen base enn default-branchen, og PR-er som endrer mer enn `dependency-updates.instructions.md`. Er det flere åpne PR-er fra branchen, beholder du høyst én av dem. Ta vare på arbeidet i en PR du lukker, slik steg 2 beskriver.
 2. Sammenlign branchen med default-branchen.
    - Endrer den bare `dependency-updates.instructions.md`, kan du slette branchen. Neste kjøring lager den på nytt.
    - Har den andre endringer, kan de være noen andres arbeid. Lag en ny branch fra den med et annet navn, slik at arbeidet blir tatt vare på, og slett deretter `shared-files/dependency-updates-instructions`.

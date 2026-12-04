@@ -35,6 +35,7 @@ module SharedFiles
   REPOSITORY_NAME = /\A[A-Za-z0-9._-]+\z/.freeze
   # applyTo globs from a repository are expanded only this far.
   MAX_ALTERNATIVES = 1000
+  MAX_BRACES = 20
   REGULAR_FILE_MODES = %w[100644 100755].freeze
 
   class Error < StandardError; end
@@ -123,37 +124,52 @@ module SharedFiles
     keys.reduce(value) { |current, key| current.is_a?(Hash) ? current[key] : nil }
   end
 
-  # Removes the comments and trailing commas that Biome accepts.
+  # Removes the comments and trailing commas that Biome accepts. A comment
+  # becomes a space, so it cannot join two tokens, and a comma is removed only
+  # when it follows a value.
   def strip_jsonc(text)
+    without_comments = +""
+    each_jsonc_token(text) do |kind, token|
+      without_comments << (kind == :comment ? " " : token)
+    end
     out = +""
+    last = nil
+    each_jsonc_token(without_comments) do |kind, token|
+      if kind == :comma && without_comments[(out.length + 1)..-1].to_s =~ /\A\s*[}\]]/ && last && !"[{,".include?(last)
+        out << " "
+      else
+        out << token
+      end
+      last = token.strip[-1] unless token.strip.empty?
+    end
+    out
+  end
+
+  # Yields the text as strings, comments, commas and other characters, so
+  # each pass sees string contents as one token.
+  def each_jsonc_token(text)
     index = 0
-    in_string = false
     while index < text.length
-      char = text[index]
-      if in_string
-        out << char
-        if char == "\\"
-          out << text[index + 1].to_s
-          index += 1
-        elsif char == '"'
-          in_string = false
-        end
-        index += 1
-      elsif char == '"'
-        in_string = true
-        out << char
-        index += 1
+      if text[index] == '"'
+        close = index + 1
+        close += text[close] == "\\" ? 2 : 1 while close < text.length && text[close] != '"'
+        raise JSON::ParserError, "unterminated string" if close >= text.length
+
+        yield :string, text[index..close]
+        index = close + 1
       elsif text[index, 2] == "//"
-        index = text.index("\n", index) || text.length
+        close = text.index("\n", index) || text.length
+        yield :comment, text[index...close]
+        index = close
       elsif text[index, 2] == "/*"
         close = text.index("*/", index + 2) or raise JSON::ParserError, "unterminated comment"
+        yield :comment, text[index...(close + 2)]
         index = close + 2
       else
-        out << char
+        yield(text[index] == "," ? :comma : :other, text[index])
         index += 1
       end
     end
-    out.gsub(/"(?:\\.|[^"\\])*"|,(?=\s*[}\]])/) { |match| match.start_with?('"') ? match : "" }
   end
 
   def apply_to_violations(path, content)
@@ -163,7 +179,7 @@ module SharedFiles
     return [Violation.new("apply-to", "#{code(path)} mangler `applyTo`.")] unless value.is_a?(String) && !value.strip.empty?
 
     invalid = split_top_level(value).map(&:strip).reject do |glob|
-      alternatives = expand_braces(glob)
+      alternatives = glob.count("{") <= MAX_BRACES ? expand_braces(glob) : nil
       alternatives && alternatives.none? do |alternative|
         alternative.strip.empty? || alternative.include?("\\") ||
           alternative.split("/").any? { |segment| segment.start_with?("_.") }
@@ -195,7 +211,8 @@ module SharedFiles
 
   # Returns every alternative of a glob with braces, for example a/b and a/c
   # for a/{b,c}. Returns nil when the braces do not match or there are more
-  # than MAX_ALTERNATIVES alternatives, so the work stays bounded.
+  # than MAX_ALTERNATIVES alternatives, so the work stays bounded. The caller
+  # limits the number of braces, which bounds the depth of the recursion.
   def expand_braces(glob, out = [])
     open = glob.index("{")
     unless open
@@ -274,14 +291,21 @@ module SharedFiles
     raise Error, "fillisten er for stor" if tree["truncated"]
 
     entries = tree.fetch("tree")
-    target = entries.select { |entry| entry["path"] == TARGET || entry["path"].to_s.start_with?("#{TARGET}/") }
-    unless target.empty? || (target.length == 1 && target.first["path"] == TARGET && REGULAR_FILE_MODES.include?(target.first["mode"]))
-      raise Error, "#{TARGET} er ikke en vanlig fil"
-    end
-
+    managed_entry(entries)
     blobs = entries.select { |entry| entry["type"] == "blob" && wanted?(entry["path"]) }
     files = blobs.map { |entry| [entry["path"], decode(github.get("#{repo}/git/blobs/#{entry['sha']}"))] }.to_h
     Snapshot.new(branch, sha, files, info["visibility"] == "public" && info["private"] == false)
+  end
+
+  # Returns the tree entry of the managed file, or nil when the path is free.
+  # Raises when the path is a directory, a symlink or a submodule, because
+  # writing a file there would remove or replace something else.
+  def managed_entry(entries)
+    target = entries.select { |entry| entry["path"] == TARGET || entry["path"].to_s.start_with?("#{TARGET}/") }
+    return nil if target.empty?
+    return target.first if target.length == 1 && target.first["path"] == TARGET && REGULAR_FILE_MODES.include?(target.first["mode"])
+
+    raise Error, "#{TARGET} er ikke en vanlig fil"
   end
 
   # Opens or updates one pull request per repository that replaces the managed
@@ -303,8 +327,10 @@ module SharedFiles
       snapshot = SharedFiles.fetch_snapshot(@github, name)
       return "à jour" unless SharedFiles.managed_file_violation(snapshot.files, template: @template)
 
-      pull = Array(@github.get("#{repo}/pulls?state=open&head=#{OWNER}:#{SharedFiles.escape(ROLLOUT_BRANCH)}")).first
-      return update_pull(repo, name, pull, snapshot.branch, apply) if pull
+      pulls = Array(@github.get("#{repo}/pulls?state=open&head=#{OWNER}:#{SharedFiles.escape(ROLLOUT_BRANCH)}"))
+      # A commit on the branch would change every pull request from it.
+      raise Error, "flere åpne PR-er bruker #{ROLLOUT_BRANCH}. Rydd opp manuelt." if pulls.length > 1
+      return update_pull(repo, name, pulls.first, snapshot.branch, apply) if pulls.any?
 
       # The commit is built on the commit whose files were checked.
       base_sha = snapshot.sha
@@ -358,8 +384,12 @@ module SharedFiles
               only_managed_file?(@github.get("#{repo}/compare/#{SharedFiles.escape(base)}...#{head}"))
       raise Error, "den åpne PR-en fra #{ROLLOUT_BRANCH} er ikke utrullingens. Rydd opp manuelt." unless owned
 
-      current = @github.get("#{repo}/contents/#{TARGET}?ref=#{head}")
-      return "PR-en er allerede à jour" if current && SharedFiles.decode(current) == @template
+      tree = @github.get("#{repo}/git/trees/#{head}?recursive=1")
+      raise Error, "fant ikke PR-ens commit" unless tree.is_a?(Hash) && !tree["truncated"]
+
+      entry = SharedFiles.managed_entry(tree.fetch("tree"))
+      current = entry && SharedFiles.decode(@github.get("#{repo}/git/blobs/#{entry['sha']}"))
+      return "PR-en er allerede à jour" if current == @template
       return "ville oppdatert PR-en" unless apply
 
       commit = commit_template(repo, head)
@@ -475,7 +505,7 @@ module SharedFiles
       rescue Error => e
         lines << "- ⚠️ #{name} kunne ikke sjekkes: #{e.message}"
         failed = true
-      rescue StandardError => e
+      rescue StandardError, SystemStackError => e
         lines << "- ⚠️ #{name} kunne ikke sjekkes: #{e.class}"
         failed = true
       end
@@ -499,7 +529,7 @@ module SharedFiles
       rescue Error => e
         lines << "- ⚠️ #{name}: #{e.message}"
         failed = true
-      rescue StandardError => e
+      rescue StandardError, SystemStackError => e
         lines << "- ⚠️ #{name}: #{e.class}"
         failed = true
       end

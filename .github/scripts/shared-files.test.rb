@@ -137,6 +137,8 @@ class SharedFilesViolationsTest < Minitest::Test
       "files is not an object" => ['{ "files": [], "markdown": true }', [unsafe]],
       "not an object" => ["[]", [unsafe]],
       "not json" => ["{ files", ["`biome.json` kan ikke leses som JSON."]],
+      "comment joins tokens" => ['{ "markdown": { "formatter": { "enabled": fa/* */lse } } }', ["`biome.json` kan ikke leses som JSON."]],
+      "comma without value" => ['{ "x": [,], "files": { "includes": ["!**/*.md"] } }', ["`biome.json` kan ikke leses som JSON."]],
       "unterminated comment" => ['{ "files": { "includes": ["!**/*.md"] } } /* end', ["`biome.json` kan ikke leses som JSON."]],
       "excludes markdown" => ['{ "files": { "includes": ["**", "!**/*.md"] } }', []],
       "force-excludes markdown" => ['{ "files": { "includes": ["**", "!!**/*.md"] } }', []],
@@ -182,6 +184,7 @@ class SharedFilesViolationsTest < Minitest::Test
       "rewritten inside braces" => [file.call(%(applyTo: "**/*.kt,src/{_.ts,*.tsx}"\n)), invalid.call("`src/{_.ts,*.tsx}`")],
       "blank alternative" => [file.call(%(applyTo: "{ ,**/*.kt}"\n)), invalid.call("`{ ,**/*.kt}`")],
       "too many alternatives" => [file.call(%(applyTo: "#{'{a,b}' * 11}"\n)), invalid.call("`#{'{a,b}' * 11}`")],
+      "deeply nested braces" => [file.call(%(applyTo: "#{'{' * 30}a#{'}' * 30}"\n)), invalid.call("`#{'{' * 30}a#{'}' * 30}`")],
       "unbalanced braces" => [file.call(%(applyTo: "src/{a,b"\n)), invalid.call("`src/{a,b`")],
       "escaped" => [file.call(%(applyTo: "**/\\\\*.kt"\n)), invalid.call("`**/\\u005c*.kt`")],
       "trailing comma" => [file.call(%(applyTo: "**/*.kt,"\n)), invalid.call("(tom)")],
@@ -214,6 +217,15 @@ class SharedFilesCheckTest < Minitest::Test
     refute_includes closed_part, "hemmelig"
     assert_includes closed_part, "regel `apply-to`"
     assert_includes closed_part, "regel `dependabot-types-node`"
+  end
+
+  def test_a_repository_that_cannot_be_checked_does_not_stop_the_others
+    deep = { SharedFiles::TARGET => TEMPLATE,
+             ".github/instructions/deep.instructions.md" => "---\napplyTo: \"#{'{' * 5000}a#{'}' * 5000}\"\n---\n" }
+    github = FakeGitHub.new(repository_responses("deep", deep).merge(repository_responses("ok", SharedFiles::TARGET => TEMPLATE)))
+    out, = capture_io { assert_equal 1, SharedFiles.check(github, %w[deep ok], template: TEMPLATE) }
+    assert_includes out, "- ❌ deep"
+    assert_includes out, "- ✅ ok"
   end
 
   def test_an_archived_repository_in_the_manifest_fails_the_check
@@ -274,7 +286,7 @@ class SharedFilesRolloutTest < Minitest::Test
 
   # A repository whose default branch main is at abc123. pull is an open pull
   # request from the rollout branch at p1, branch a leftover rollout branch.
-  def repository(target_content, pull: nil, pull_content: nil, branch: nil, compare: self.compare)
+  def repository(target_content, pull: nil, pull_content: nil, pull_mode: "100644", branch: nil, compare: self.compare)
     files = { ".github/dependabot.yml" => "version: 2\nupdates: []\n" }
     files[TARGET] = target_content if target_content
     responses = repository_responses("example", files).merge(
@@ -282,7 +294,11 @@ class SharedFilesRolloutTest < Minitest::Test
       "#{REPO}/git/commits/abc123" => { "tree" => { "sha" => "tree-abc123" } },
       "#{REPO}/git/commits/p1" => { "tree" => { "sha" => "tree-p1" } },
     )
-    responses["#{REPO}/contents/#{TARGET}?ref=p1"] = blob(pull_content) if pull_content
+    if pull_content
+      responses["#{REPO}/git/trees/p1?recursive=1"] =
+        { "tree" => [{ "path" => TARGET, "type" => "blob", "mode" => pull_mode, "sha" => "p1-target" }] }
+      responses["#{REPO}/git/blobs/p1-target"] = blob(pull_content)
+    end
     if pull
       responses["#{REPO}/compare/main...p1"] = compare
     end
@@ -400,6 +416,21 @@ class SharedFilesRolloutTest < Minitest::Test
     github.responses["#{REPO}/compare/abc123...new2"] = compare(files: [TARGET, "x"])
     assert_raises(SharedFiles::Error) { rollout(github) }
     assert_equal [%w[POST /git/trees], %w[POST /git/commits]], calls(github)
+  end
+
+  def test_a_symlink_in_the_pull_request_is_never_replaced
+    github = repository("# Old\n", pull: pull, pull_content: "# Older\n", pull_mode: "120000")
+    error = assert_raises(SharedFiles::Error) { rollout(github) }
+    assert_match(/ikke en vanlig fil/, error.message)
+    assert_empty github.writes
+  end
+
+  def test_a_branch_shared_by_several_pull_requests_is_never_changed
+    github = repository("# Old\n", pull: pull, pull_content: "# Older\n")
+    github.responses[PULLS] = [pull, pull(user: "someone").merge("number" => 8)]
+    error = assert_raises(SharedFiles::Error) { rollout(github) }
+    assert_match(/flere åpne PR-er/, error.message)
+    assert_empty github.writes
   end
 
   def test_changes_that_the_rollout_did_not_make_are_never_touched
