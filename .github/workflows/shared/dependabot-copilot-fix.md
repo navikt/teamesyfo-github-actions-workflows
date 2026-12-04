@@ -476,9 +476,13 @@ jobs:
         with:
           name: copilot-fix-lockfile
           path: /tmp/copilot-fix-lockfile
+      # gh-aw setter persist-credentials: false på checkout, så tokenet gis
+      # bare til git push.
       - name: Commit og push
         id: push
         env:
+          GIT_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           STATUS: ${{ needs.lockfile.outputs.status }}
           LOCKFILE: ${{ needs.lockfile.outputs.lockfile }}
           HEAD_REF: ${{ needs.pre_activation.outputs.head_ref }}
@@ -513,7 +517,10 @@ jobs:
             git commit --quiet -m "Oppdater $LOCKFILE etter Copilots endring i package.json"
             commit=$(git rev-parse HEAD)
           fi
-          git push origin "$commit:refs/heads/$HEAD_REF"
+          header=$(printf 'x-access-token:%s' "$GIT_TOKEN" | base64 -w 0)
+          echo "::add-mask::$header"
+          git -c "http.https://github.com/.extraheader=Authorization: Basic $header" \
+            push "https://github.com/$REPO.git" "$commit:refs/heads/$HEAD_REF"
           echo "head_sha=$commit" >> "$GITHUB_OUTPUT"
   # CI lytter på ready_for_review i repoer med ci-start: ready-for-review.
   # GitHub krever contents: write for å gjøre en PR om til draft. Jobben sjekker
