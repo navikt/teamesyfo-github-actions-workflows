@@ -23,9 +23,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    # The App key lives in this environment, which only the default branch may
-    # use. Without the App, the job reads public repositories with GITHUB_TOKEN.
-    environment: shared-files
+    # Holds only the key of the read-only App, never the key that can write.
+    # Without that App, the job reads public repositories with GITHUB_TOKEN.
+    environment: shared-files-read
     permissions:
       contents: read
     steps:
@@ -39,8 +39,6 @@ jobs:
           names="$(ruby .github/scripts/shared-files.rb list)"
           echo "names=$names" >> "$GITHUB_OUTPUT"
 
-      # Only for the repositories in the manifest, also when the App is
-      # installed on more.
       - name: Create a read-only App token
         id: app-token
         if: vars.SHARED_FILES_APP_CLIENT_ID != ''

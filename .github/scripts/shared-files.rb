@@ -33,6 +33,9 @@ module SharedFiles
   TYPES_NODE = "@types/node"
   SEMVER_MAJOR = "version-update:semver-major"
   REPOSITORY_NAME = /\A[A-Za-z0-9._-]+\z/.freeze
+  # applyTo globs from a repository are expanded only this far.
+  MAX_ALTERNATIVES = 1000
+  REGULAR_FILE_MODES = %w[100644 100755].freeze
 
   class Error < StandardError; end
 
@@ -143,7 +146,8 @@ module SharedFiles
       elsif text[index, 2] == "//"
         index = text.index("\n", index) || text.length
       elsif text[index, 2] == "/*"
-        index = (text.index("*/", index + 2) || text.length) + 2
+        close = text.index("*/", index + 2) or raise JSON::ParserError, "unterminated comment"
+        index = close + 2
       else
         out << char
         index += 1
@@ -161,7 +165,8 @@ module SharedFiles
     invalid = split_top_level(value).map(&:strip).reject do |glob|
       alternatives = expand_braces(glob)
       alternatives && alternatives.none? do |alternative|
-        alternative.empty? || alternative.include?("\\") || alternative.split("/").any? { |segment| segment.start_with?("_.") }
+        alternative.strip.empty? || alternative.include?("\\") ||
+          alternative.split("/").any? { |segment| segment.start_with?("_.") }
       end
     end
     return [] if invalid.empty?
@@ -189,10 +194,16 @@ module SharedFiles
   end
 
   # Returns every alternative of a glob with braces, for example a/b and a/c
-  # for a/{b,c}, or nil when the braces do not match.
-  def expand_braces(glob)
+  # for a/{b,c}. Returns nil when the braces do not match or there are more
+  # than MAX_ALTERNATIVES alternatives, so the work stays bounded.
+  def expand_braces(glob, out = [])
     open = glob.index("{")
-    return glob.include?("}") ? nil : [glob] unless open
+    unless open
+      return nil if glob.include?("}")
+
+      out << glob
+      return out.length > MAX_ALTERNATIVES ? nil : out
+    end
 
     depth = 0
     close = (open...glob.length).find do |index|
@@ -202,10 +213,10 @@ module SharedFiles
     end
     return nil unless close
 
-    expanded = split_top_level(glob[(open + 1)...close]).flat_map do |choice|
-      expand_braces(glob[0...open] + choice + glob[(close + 1)..-1])
+    split_top_level(glob[(open + 1)...close]).each do |choice|
+      return nil unless expand_braces(glob[0...open] + choice + glob[(close + 1)..-1], out)
     end
-    expanded.include?(nil) ? nil : expanded
+    out
   end
 
   def repositories
@@ -262,7 +273,13 @@ module SharedFiles
     raise Error, "fant ikke default-branchen" unless tree
     raise Error, "fillisten er for stor" if tree["truncated"]
 
-    blobs = tree.fetch("tree").select { |entry| entry["type"] == "blob" && wanted?(entry["path"]) }
+    entries = tree.fetch("tree")
+    target = entries.select { |entry| entry["path"] == TARGET || entry["path"].to_s.start_with?("#{TARGET}/") }
+    unless target.empty? || (target.length == 1 && target.first["path"] == TARGET && REGULAR_FILE_MODES.include?(target.first["mode"]))
+      raise Error, "#{TARGET} er ikke en vanlig fil"
+    end
+
+    blobs = entries.select { |entry| entry["type"] == "blob" && wanted?(entry["path"]) }
     files = blobs.map { |entry| [entry["path"], decode(github.get("#{repo}/git/blobs/#{entry['sha']}"))] }.to_h
     Snapshot.new(branch, sha, files, info["visibility"] == "public" && info["private"] == false)
   end
@@ -303,6 +320,9 @@ module SharedFiles
       return "ville åpnet PR" unless apply
 
       commit = commit_template(repo, base_sha)
+      unless only_managed_file?(@github.get("#{repo}/compare/#{base_sha}...#{commit}"))
+        raise Error, "den nye commiten endrer mer enn #{TARGET}, så branchen er ikke endret"
+      end
       if existing
         move_branch(repo, commit)
       else
@@ -342,7 +362,11 @@ module SharedFiles
       return "PR-en er allerede à jour" if current && SharedFiles.decode(current) == @template
       return "ville oppdatert PR-en" unless apply
 
-      move_branch(repo, commit_template(repo, head))
+      commit = commit_template(repo, head)
+      unless only_managed_file?(@github.get("#{repo}/compare/#{head}...#{commit}"))
+        raise Error, "den nye commiten endrer mer enn #{TARGET}, så branchen er ikke endret"
+      end
+      move_branch(repo, commit)
       "oppdaterte PR-en"
     end
 

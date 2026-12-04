@@ -34,7 +34,7 @@ Dette repoet samler reusable workflows og composite actions for Team eSyfo sine 
 
 ## Delte filer i teamets repoer
 
-[`shared-files-check.yaml`](.github/workflows/shared-files-check.yaml) sjekker hver uke at repoene i [`.github/shared-files.yaml`](.github/shared-files.yaml) har en byte-lik `dependency-updates.instructions.md` og følger reglene for `biome.json`, `dependabot.yml` og `applyTo`. [`shared-files-rollout.yaml`](.github/workflows/shared-files-rollout.yaml) åpner PR-er med malen når noen starter den manuelt. Se [docs/shared-files.md](docs/shared-files.md).
+[`shared-files-check.yaml`](.github/workflows/shared-files-check.yaml) sjekker hver uke at repoene i [`.github/shared-files.yaml`](.github/shared-files.yaml) har en byte-lik `dependency-updates.instructions.md` og følger reglene for `biome.json`, `dependabot.yml` og `applyTo`. [`shared-files-rollout.yaml`](.github/workflows/shared-files-rollout.yaml) startes manuelt. Den viser først bare hva den ville gjort, og åpner eller oppdaterer PR-er med malen bare med `apply`. Se [docs/shared-files.md](docs/shared-files.md).
 
 ## Oppsettguider
 

@@ -4,7 +4,7 @@ name: Shared files rollout
 # whose dependency-updates.instructions.md differs from the template in
 # docs/templates. It writes no other file and never merges. Runs only when
 # started manually on the default branch, and only shows what it would do
-# unless "apply" is set. Needs the GitHub App. See docs/shared-files.md.
+# unless "apply" is set. See docs/shared-files.md.
 
 on:
   workflow_dispatch:
@@ -30,15 +30,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    environment: shared-files
+    # Only a run with apply gets the environment that holds the key of the App
+    # that can write. A dry run gets the read-only App, or GITHUB_TOKEN.
+    environment: ${{ inputs.apply && 'shared-files-rollout' || 'shared-files-read' }}
     permissions:
       contents: read
     steps:
-      - name: Require the GitHub App
-        if: vars.SHARED_FILES_APP_CLIENT_ID == ''
+      - name: Require the App settings
+        env:
+          APPLY: ${{ inputs.apply }}
+          CLIENT_ID: ${{ vars.SHARED_FILES_APP_CLIENT_ID }}
+          ROLLOUT_APP_SLUG: ${{ vars.SHARED_FILES_ROLLOUT_APP_SLUG }}
         run: |
-          echo "::error::Set the variable SHARED_FILES_APP_CLIENT_ID and the secret SHARED_FILES_APP_PRIVATE_KEY in the environment shared-files. See docs/shared-files.md."
-          exit 1
+          if [ -z "$ROLLOUT_APP_SLUG" ]; then
+            echo "::error::Set the repository variable SHARED_FILES_ROLLOUT_APP_SLUG. See docs/shared-files.md."
+            exit 1
+          fi
+          if [ "$APPLY" = "true" ] && [ -z "$CLIENT_ID" ]; then
+            echo "::error::Set SHARED_FILES_APP_CLIENT_ID and SHARED_FILES_APP_PRIVATE_KEY in the environment shared-files-rollout. See docs/shared-files.md."
+            exit 1
+          fi
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,35 +70,35 @@ jobs:
           fi
           echo "names=$names" >> "$GITHUB_OUTPUT"
 
-      # A dry run only reads, so it gets a read-only token.
-      - name: Create a read-only App token
-        id: read-token
-        if: ${{ !inputs.apply }}
+      - name: Create an App token
+        id: app-token
+        if: vars.SHARED_FILES_APP_CLIENT_ID != ''
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.SHARED_FILES_APP_CLIENT_ID }}
           private-key: ${{ secrets.SHARED_FILES_APP_PRIVATE_KEY }}
           owner: navikt
           repositories: ${{ steps.select.outputs.names }}
-          permission-contents: read
-          permission-pull-requests: read
+          permission-contents: ${{ inputs.apply && 'write' || 'read' }}
+          permission-pull-requests: ${{ inputs.apply && 'write' || 'read' }}
 
-      - name: Create an App token that can open pull requests
-        id: write-token
-        if: ${{ inputs.apply }}
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.SHARED_FILES_APP_CLIENT_ID }}
-          private-key: ${{ secrets.SHARED_FILES_APP_PRIVATE_KEY }}
-          owner: navikt
-          repositories: ${{ steps.select.outputs.names }}
-          permission-contents: write
-          permission-pull-requests: write
+      # With apply, the token must come from the App that owns the rollout's
+      # pull requests, or the ownership checks would compare the wrong App.
+      - name: Check the App
+        if: inputs.apply
+        env:
+          TOKEN_APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          ROLLOUT_APP_SLUG: ${{ vars.SHARED_FILES_ROLLOUT_APP_SLUG }}
+        run: |
+          if [ "$TOKEN_APP_SLUG" != "$ROLLOUT_APP_SLUG" ]; then
+            echo "::error::The App in shared-files-rollout is not SHARED_FILES_ROLLOUT_APP_SLUG."
+            exit 1
+          fi
 
       - name: Roll out
         env:
-          GH_TOKEN: ${{ steps.write-token.outputs.token || steps.read-token.outputs.token }}
-          APP_SLUG: ${{ steps.write-token.outputs.app-slug || steps.read-token.outputs.app-slug }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          APP_SLUG: ${{ vars.SHARED_FILES_ROLLOUT_APP_SLUG }}
           APPLY: ${{ inputs.apply }}
           REPOSITORIES: ${{ steps.select.outputs.names }}
         run: |

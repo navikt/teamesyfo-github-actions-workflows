@@ -16,6 +16,7 @@ class FakeGitHub
     @refs = refs
     @ancestors = ancestors
     @parents = {}
+    @changed = {}
     @writes = []
   end
 
@@ -32,8 +33,12 @@ class FakeGitHub
     @fail_write = block
   end
 
+  # A comparison with a commit that the fake created lists the paths that its
+  # tree write changed, unless the test gave another response.
   def get(path)
-    response = @responses.fetch(path) { nil }
+    created = path[%r{/compare/[^.]+\.\.\.(new\d+)\z}, 1]
+    generated = created && { "ahead_by" => 1, "files" => @changed[created].map { |file| { "filename" => file } } }
+    response = @responses.fetch(path) { generated }
     @after_get&.call(path)
     response
   end
@@ -42,7 +47,11 @@ class FakeGitHub
     raise SharedFiles::Error, "GitHub #{method}: HTTP 500" if @fail_write&.call(method, path)
 
     response = { "sha" => "new#{@writes.length + 1}" }
-    @parents[response["sha"]] = body["parents"] if path.end_with?("/git/commits")
+    @changed[response["sha"]] = body["tree"].map { |entry| entry["path"] } if path.end_with?("/git/trees")
+    if path.end_with?("/git/commits")
+      @parents[response["sha"]] = body["parents"]
+      @changed[response["sha"]] = @changed[body["tree"]]
+    end
     if path.end_with?("/git/refs")
       branch = body["ref"].delete_prefix("refs/heads/")
       raise SharedFiles::Error, "GitHub POST: HTTP 422" if @refs[branch]
@@ -77,7 +86,9 @@ def repository_responses(name, files, visibility: "public")
               "private" => visibility == "private" },
     "#{repo}/git/ref/heads/main" => { "object" => { "sha" => "abc123" } },
     "#{repo}/git/trees/abc123?recursive=1" => {
-      "tree" => files.keys.each_with_index.map { |path, i| { "path" => path, "type" => "blob", "sha" => "#{name}-#{i}" } },
+      "tree" => files.keys.each_with_index.map do |path, i|
+        { "path" => path, "type" => "blob", "mode" => "100644", "sha" => "#{name}-#{i}" }
+      end,
       "truncated" => false,
     },
   }
@@ -126,6 +137,7 @@ class SharedFilesViolationsTest < Minitest::Test
       "files is not an object" => ['{ "files": [], "markdown": true }', [unsafe]],
       "not an object" => ["[]", [unsafe]],
       "not json" => ["{ files", ["`biome.json` kan ikke leses som JSON."]],
+      "unterminated comment" => ['{ "files": { "includes": ["!**/*.md"] } } /* end', ["`biome.json` kan ikke leses som JSON."]],
       "excludes markdown" => ['{ "files": { "includes": ["**", "!**/*.md"] } }', []],
       "force-excludes markdown" => ['{ "files": { "includes": ["**", "!!**/*.md"] } }', []],
       "markdown formatter off" => ['{ "markdown": { "formatter": { "enabled": false } } }', []],
@@ -168,6 +180,8 @@ class SharedFilesViolationsTest < Minitest::Test
       "rewritten by biome" => [file.call(%(applyTo: "**/*.kt,**/_.gradle.kts"\n)), invalid.call("`**/_.gradle.kts`")],
       "braces" => [file.call(%(applyTo: "src/{a,b/{c,d}}/*.kt"\n)), []],
       "rewritten inside braces" => [file.call(%(applyTo: "**/*.kt,src/{_.ts,*.tsx}"\n)), invalid.call("`src/{_.ts,*.tsx}`")],
+      "blank alternative" => [file.call(%(applyTo: "{ ,**/*.kt}"\n)), invalid.call("`{ ,**/*.kt}`")],
+      "too many alternatives" => [file.call(%(applyTo: "#{'{a,b}' * 11}"\n)), invalid.call("`#{'{a,b}' * 11}`")],
       "unbalanced braces" => [file.call(%(applyTo: "src/{a,b"\n)), invalid.call("`src/{a,b`")],
       "escaped" => [file.call(%(applyTo: "**/\\\\*.kt"\n)), invalid.call("`**/\\u005c*.kt`")],
       "trailing comma" => [file.call(%(applyTo: "**/*.kt,"\n)), invalid.call("(tom)")],
@@ -371,6 +385,21 @@ class SharedFilesRolloutTest < Minitest::Test
     end
     assert_equal "åpnet PR", rollout(github)
     assert_equal ["abc123"], github.writes[1].last.fetch("parents")
+  end
+
+  def test_a_managed_path_that_is_not_a_regular_file_is_never_replaced
+    github = repository(nil)
+    github.responses["#{REPO}/git/trees/abc123?recursive=1"]["tree"] << { "path" => "#{TARGET}/x", "type" => "blob", "mode" => "100644" }
+    error = assert_raises(SharedFiles::Error) { rollout(github) }
+    assert_match(/ikke en vanlig fil/, error.message)
+    assert_empty github.writes
+  end
+
+  def test_a_commit_that_changes_more_than_the_managed_file_is_never_used
+    github = repository("# Old\n")
+    github.responses["#{REPO}/compare/abc123...new2"] = compare(files: [TARGET, "x"])
+    assert_raises(SharedFiles::Error) { rollout(github) }
+    assert_equal [%w[POST /git/trees], %w[POST /git/commits]], calls(github)
   end
 
   def test_changes_that_the_rollout_did_not_make_are_never_touched
