@@ -69,13 +69,13 @@ The `automerge` job runs only on the schedule or on a manual run on the default 
 - At least one required status check has reported on the head commit, and every required check that has reported has succeeded, been skipped or concluded neutral. The rulesets and branch protection of the repository decide which checks are required.
 - On the head commit, no check run, commit status or workflow run has failed, been cancelled or timed out, none is still running, and at least one has succeeded. Skipped and neutral checks do not count as successful. A cancelled workflow run stops counting when the same workflow has started a newer run for the same event and branch, for example after the pull request was reopened. A newer run does not replace a run that failed or timed out. That run blocks until someone re-runs it and it succeeds.
 - The default branch has a merge queue. The pull request is not in the queue, and its head commit has never been in the queue. See [Merge queue](#merge-queue).
-- The merge window is open. Scheduled runs pause on Saturdays, Sundays, 1 May, 17 May and from 24 December to 1 January (Europe/Oslo). A manual run (`workflow_dispatch`) ignores the merge window.
+- The merge window is open. Scheduled runs pause on Saturdays, Sundays, 1 May, 17 May and from 24 December to 1 January (Europe/Oslo). Setting `nightly: true` also limits scheduled approvals and new merge queue entries to 02:00–06:59 Oslo time. The default is `false`. A manual run (`workflow_dispatch`) ignores the merge window.
 
 This step never approves. It dismisses approvals from the App of commits that are no longer the head. It also dismisses every approval from the App on a pull request that no longer targets the default branch, and then skips that pull request. If it cannot dismiss such an approval, it skips the pull request.
 
 **2. Approve and add to the merge queue (the App).** When at least one pull request is ready, the workflow creates a short-lived token for the GitHub App. For each pull request, it:
 
-1. Reads the current pull request, reviews, checks, queue history, commits and head-branch activity again. Scheduled runs also check the merge window for each candidate before approval.
+1. Reads the current pull request, reviews, checks, queue history, commits and head-branch activity again. Scheduled runs check the current Oslo time for each candidate before approval and again before requesting a queue entry.
 2. Approves exactly the head commit as `teamesyfo-automerge[bot]`, reusing an existing App approval of that SHA if present.
 3. Adds the pull request to the merge queue with `expectedHeadOid`, so GitHub rejects it if the head has changed. GitHub merges the pull request when the checks in the queue pass.
 
@@ -120,8 +120,8 @@ name: Dependabot automerge
 
 on:
   schedule:
-    # Every 30 minutes on weekdays, 07:00–15:30 in Oslo.
-    - cron: "*/30 7-15 * * 1-5"
+    # Every 30 minutes on weekdays during the overnight merge window in Oslo.
+    - cron: "3,33 2-6 * * 1-5"
       timezone: "Europe/Oslo"
   workflow_dispatch:
 
@@ -136,6 +136,8 @@ jobs:
       pull-requests: write
       statuses: read
     uses: navikt/teamesyfo-github-actions-workflows/.github/workflows/dependabot-automerge-v2.yaml@<full commit SHA> # vX.Y.Z
+    with:
+      nightly: true
     secrets:
       AUTOMERGE_APP_PRIVATE_KEY: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
 ```
@@ -151,7 +153,7 @@ jobs:
       exclude-patterns:
         - "navikt/teamesyfo-github-actions-workflows*"
   ```
-- Set `time: "06:00"` and `timezone: Europe/Oslo` in the schedule of every `updates` entry in `dependabot.yml`. CI then finishes before the first run at 07:00, so merges and deploys happen early in the morning and do not compete with your own pull requests in the merge queue. Without `timezone`, Dependabot reads `time` as UTC. Without `time`, it picks a random time.
+- Set an explicit weekday time in `Europe/Oslo` for each package ecosystem in `dependabot.yml`. Nightly consumers stagger these checks between 01:11 and 01:47. A patch or minor that entered the queue before 07:00 can finish its required checks and merge later.
 - Add `exclude-paths` to the `github-actions` entry in `dependabot.yml`, so Dependabot does not change the compiled [gh-aw](dependabot-copilot-fix.md) lock files:
 
   ```yaml

@@ -1,6 +1,6 @@
 # Dependabot Copilot-fix (pilot)
 
-`dependabot-copilot-fix` is a [GitHub Agentic Workflow](https://github.github.com/gh-aw/) that lets Copilot analyse and fix each Dependabot pull request that [automerge v2](dependabot-automerge.md) leaves for a human, for example a major update. Copilot reads the upstream release notes, the code and the CI logs. When the update needs a change, Copilot pushes one commit to the Dependabot branch. When that commit changes `package.json`, the workflow adds a commit with the new lockfile. It writes a comment with its analysis and a recommendation, or the workflow says that no analysis was published. A human reviews, starts CI and approves.
+`dependabot-copilot-fix` is a [GitHub Agentic Workflow](https://github.github.com/gh-aw/) that lets Copilot analyse and fix each Dependabot pull request that [automerge v2](dependabot-automerge.md) leaves for a human, for example a major update. Copilot reads the upstream release notes, the code and the CI logs. When the update needs a change, Copilot pushes one commit to the Dependabot branch. When that commit changes `package.json`, the workflow adds a commit with the new lockfile. It writes a comment with its analysis and a recommendation, or the workflow says that no analysis was published. In automatic mode, CI starts on the final commit. A human reviews and decides whether to merge.
 
 The workflow is a pilot. See [#299](https://github.com/navikt/teamesyfo-github-actions-workflows/issues/299).
 
@@ -8,13 +8,13 @@ The agent replaces the Copilot code review of these pull requests. A review that
 
 ## How it works
 
-1. The schedule runs at :15 and :45 between 07 and 15 on weekdays, Oslo time, a quarter of an hour after v2. The selector `actions/dependabot-automerge/copilot-fix` checks the open Dependabot pull requests, oldest first, without AI. It starts the workflow again with the number of the first pull request that qualifies. When no pull request qualifies, the agent does not start.
+1. The consumer schedules the workflow on weekdays, Oslo time. Nightly consumers run two rounds, at staggered times during the 03 and 05 hours. The selector `actions/dependabot-automerge/copilot-fix` checks the open Dependabot pull requests, oldest first, without AI. It starts the workflow again with the number of the first pull request that qualifies. When no pull request qualifies, the agent does not start.
 2. A pull request qualifies when CI is red on its head commit, or when the [policy](dependabot-automerge.md#policy) of v2 leaves the update for a human. The selector uses the same `classifyUpdate` as v2. The newest Copilot review of the same update, if any, is passed to the agent as context.
 3. The selector skips a pull request that is a draft, targets another branch, comes from a fork, has commits from others than Dependabot, or changed while the selector read it. It also skips a pull request with the label `copilot-fix`, unless Dependabot has changed the update since the analysis. The workflow marks the analysis comment with the analysed commit (`<!-- copilot-fix-head <sha> -->`), and the selector compares its dependencies and versions with the head, as v2 does for Copilot reviews.
 4. The agent reads the release notes, changelog and migration guide between the two versions, through the GitHub tools for public repositories and `curl` against GitHub and a list of documentation sites, the code, the end of the log of each failed CI job and any Copilot review. It fixes what the update requires, and builds and tests locally. The workflow fetches the logs with `actions: read` before the agent starts, installs dependencies from the npm or pnpm lockfile with lifecycle scripts disabled, and provides a writable Gradle home and a copy of the JDK truststore, because the sandbox cannot write to `~/.gradle` and cannot read the JDK's `cacerts` link. The repository decides how in the section «Bygg og verifiser».
    The agent has the skills of [Grillmester](https://github.com/navikt/grillmester), installed with gh-aw `plugins:`, and loads `aksel`, `nav-platform`, `security-review`, `diagnosing-bugs` or `tdd` when the update touches their area. It does not use the Grillmester agents, which are made for interactive sessions.
-5. Before a push, a separate `general-purpose` subagent reviews the committed diff read-only with the `review` skill, the upstream release notes and any instruction from `/copilot-fix` or a manual `workflow_dispatch` with `pr-number`, and returns a verdict. The agent fixes material findings and asks for one more review. It pushes only after a complete review of the exact commit with the verdict `APPROVED` or `CONCERNS`, every finding marked `material` or `minor`, and no material findings. `CHANGES_REQUIRED`, `MISSING_EVIDENCE`, an unmarked finding, and a missing, failed, incomplete or truncated review count as open findings. The review is advisory: the prompt controls it, and no technical gate stops the push when it is missing or fails. The gates are `allowed-files`, the [`package.json` check](#packagejson), the head check, threat detection and a human who starts CI and merges. The agent pushes one commit to the branch. The push stops when the head of the pull request has moved since the selection, when the push changes other files than `src/`, `build.gradle.kts`, `gradle/libs.versions.toml` and the root `package.json`, when the change to `package.json` is not allowed, or when threat detection finds a problem. The head check runs just before the push, so a commit that arrives between the check and the push is not caught.
-6. The pull request gets the agent's comment: what changed upstream, what affects this repository, what it changed and ran, the verdict and material findings of the review before the push, a recommendation and the uncertainty. After a push, the workflow adds a comment that tells how to start CI, and whether the prepared lockfile reached that exact commit. The push uses `GITHUB_TOKEN`, so CI does not start by itself.
+5. Before a push, a separate `general-purpose` subagent reviews the committed diff read-only with the `review` skill, the upstream release notes and any instruction from `/copilot-fix` or a manual `workflow_dispatch` with `pr-number`, and returns a verdict. The agent fixes material findings and asks for one more review. It pushes only after a complete review of the exact commit with the verdict `APPROVED` or `CONCERNS`, every finding marked `material` or `minor`, and no material findings. `CHANGES_REQUIRED`, `MISSING_EVIDENCE`, an unmarked finding, and a missing, failed, incomplete or truncated review count as open findings. The review is advisory: the prompt controls it, and no technical gate stops the push when it is missing or fails. The gates are `allowed-files`, the [`package.json` check](#packagejson), the head check, threat detection, CI and human review. The agent pushes one commit to the branch. The push stops when the head of the pull request has moved since the selection, when the push changes other files than `src/`, `build.gradle.kts`, `gradle/libs.versions.toml` and the root `package.json`, when the change to `package.json` is not allowed, or when threat detection finds a problem. The head check runs just before the push, so a commit that arrives between the check and the push is not caught.
+6. The pull request gets the agent's comment: what changed upstream, what affects this repository, what it changed and ran, the verdict and material findings of the review before the push, a recommendation and the uncertainty. In automatic mode the same comment receives the validation results. The manual modes give instructions for starting CI after a push.
 7. Last, the workflow checks the pull request again and sets the label `copilot-fix`, so the next run skips it. The outcomes are:
    - The head is no longer the validated commit, the agent's push or the workflow's commit on top of the push: no label. A later run analyses the new head. After a push, the workflow verifies the current head against the CI instruction for this run. A failed follow-up push leaves the pull request unlabelled.
    - The pull request has the agent's comment from this run: the label is set.
@@ -47,6 +47,20 @@ A team member with write access can comment on a Dependabot pull request:
 
 The comment starts the selector, which checks the author's access without logging the author's name and that the pull request is from Dependabot, and starts the workflow with the text as an instruction. The pull request qualifies even when the agent has handled it before or it is a draft. The agent follows the instruction within the same rules and file limits, pushes one commit and comments. `/copilot-fix` without text asks for a new analysis. A manual `workflow_dispatch` can also pass `instruction`, but only together with `pr-number`. Without `pr-number`, the selector picks a pull request and starts the run without the instruction. Only new comments count, not edited ones. The organization pays for the run.
 
+## Overnight validation
+
+Dependabot opens its normal pull requests first. Eligible patch and minor updates pass through the existing merge queue. A major or an update with additional code commits needs human review. In repositories with a production deployment on `main`, merging at night also releases at night.
+
+With `ci-start: automatic`, the assessment runs on a draft PR. It records which upstream changes affect the repository, including when a major requires no edit. The workflow explicitly dispatches the consumer’s `dependency-validation.yaml` on its default branch with the final PR SHA, analysis run and comment ID. The final SHA includes the lockfile commit when one was needed.
+
+The validator builds and tests that commit, checks code scanning and other GitHub checks, and records any configured runtime smoke test. The report updates the original assessment with the results, commit and run link. An explicit recommendation for review and a successful validation make the PR ready. A failed check, missing evidence or a recommendation for manual follow-up keeps it in draft. A moved head needs a new assessment. Retry a failed validation from its Actions run while the PR still has that head. Use `/copilot-fix` for a fresh assessment.
+
+For pnpm builds, the validator reads exact `@navikt` and `@nais` package versions from the PR lockfile. A separate step fetches those versions from GitHub Packages in a clean directory with the read-only package token. The build then installs the PR's actual lockfile with `--frozen-lockfile` and lifecycle scripts disabled, without the token.
+
+The prefetch step also saves publication dates in pnpm 11's metadata cache so the frozen install can enforce the repository's `minimumReleaseAge`. When upgrading pnpm to a new major, verify with an empty store and metadata cache that a mature private package installs and that pnpm rejects a version younger than the configured age.
+
+The `next-demo` profile starts the built LPS application on an isolated runner and checks readiness and the form over HTTP. It uses synthetic data and performs no submission to the receiving backend. The demo runs full Biome lint. Its two existing missing-title findings on the unchanged Next.js and Vercel starter SVGs are recorded as baseline findings. A change to either file or another error fails the check. The comment identifies which runtime and deployment checks ran.
+
 ## Setup
 
 1. Set `copilot-review: false` on the v2 caller in `.github/workflows/dependabot-automerge.yaml`.
@@ -55,6 +69,7 @@ The comment starts the selector, which checks the author's access without loggin
 4. Run `gh aw compile dependabot-copilot-fix --approve` and commit the `.md`, the `.lock.yml` and `.github/aw/actions-lock.json`. `--approve` is needed the first time, because the compiler asks for approval of new actions.
 5. Add `exclude-paths: [".github/workflows/*.lock.yml"]` to the `github-actions` entry in `dependabot.yml`. Otherwise Dependabot can move the selector pin in the `.lock.yml` away from the import. See [Caller workflow](dependabot-automerge.md#caller-workflow).
 6. Choose `ci-start`:
+   - `automatic` starts exact-commit validation for both changed and unchanged assessments. Install the [consumer validation workflow](templates/dependency-validation.yaml) as `.github/workflows/dependency-validation.yaml` on the default branch. Pin its validator and report action to the same release as the selector and import. Use `next-demo` for LPS-demo, `next` for the two Next.js frontends, `gradle-unittest` for syfomotebehov, and `gradle` for the remaining Gradle services.
    - `ready-for-review`: the workflow converts the pull request to a draft after the push. GitHub requires `contents: write` for this, so a separate job does it without checking out code. CI must listen to `pull_request` type `ready_for_review`. A human presses **Ready for review** to start CI.
    - `empty-commit`: the comment asks a human to push an empty commit to start CI.
 
@@ -75,7 +90,7 @@ model: claude-opus-5.5
 
 on:
   schedule:
-    - cron: "15,45 7-15 * * 1-5"
+    - cron: "8 3,5 * * 1-5"
       timezone: "Europe/Oslo"
   # /copilot-fix <instruks> i en PR-kommentar. Velgeren sjekker skrivetilgang.
   slash_command:
@@ -146,7 +161,7 @@ network:
 imports:
   - uses: navikt/teamesyfo-github-actions-workflows/.github/workflows/shared/dependabot-copilot-fix.md@<sha> # vX.Y.Z
     with:
-      ci-start: ready-for-review
+      ci-start: automatic
 ---
 
 ## Bygg og verifiser
@@ -160,7 +175,7 @@ The selector step must have `id: select`, because the shared jobs read its outpu
 
 ## Update
 
-The compiled `.lock.yml` pins the selector and the shared file to commit SHAs. A change in this repository reaches a consumer only when the consumer moves both pins to the SHA of a new [release](dependabot-automerge.md#releases), runs `gh aw compile` and merges the result. Use one pull request per repository, as for v2.
+The compiled `.lock.yml` pins the selector and the shared file to commit SHAs. A change in this repository reaches a consumer only when the consumer moves the selector, import and automatic validation workflow pins to the SHA of a new [release](dependabot-automerge.md#releases), runs `gh aw compile` and merges the result. Use one pull request per repository, as for v2.
 
 ## Known limits
 

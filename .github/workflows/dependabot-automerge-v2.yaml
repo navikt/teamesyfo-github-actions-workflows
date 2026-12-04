@@ -26,6 +26,10 @@ name: Dependabot automerge (v2)
 on:
   workflow_call:
     inputs:
+      nightly:
+        description: "On scheduled runs, approve and enqueue only between 02:00 and 06:59 Europe/Oslo."
+        type: boolean
+        default: false
       copilot-review:
         description: "Request a Copilot code review of the Dependabot PRs that need a human. Set to false in a repository that runs dependabot-copilot-fix, which analyses those PRs itself. See docs/dependabot-copilot-fix.md."
         type: boolean
@@ -67,6 +71,7 @@ jobs:
         uses: $/actions/dependabot-automerge
         with:
           app-private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
+          nightly: ${{ inputs.nightly }}
 
   review:
     name: Request Copilot review of Dependabot PRs

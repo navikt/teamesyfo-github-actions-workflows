@@ -264,6 +264,21 @@ describe('isMergeWindowOpen', () => {
       assert.equal(isMergeWindowOpen(new Date(iso)), expected)
     })
   }
+
+  for (const [name, iso, expected] of [
+    ['01:59:59 CET', '2026-11-24T00:59:59Z', false],
+    ['02:00 CET', '2026-11-24T01:00:00Z', true],
+    ['06:59:59 CET', '2026-11-24T05:59:59Z', true],
+    ['07:00 CET', '2026-11-24T06:00:00Z', false],
+    ['02:00 CEST', '2026-06-01T00:00:00Z', true],
+    ['07:00 CEST', '2026-06-01T05:00:00Z', false],
+    ['03:00 on Saturday', '2026-11-28T02:00:00Z', false],
+    ['03:00 on 1 May', '2026-05-01T01:00:00Z', false],
+  ]) {
+    it(`nightly at ${name} -> ${expected}`, () => {
+      assert.equal(isMergeWindowOpen(new Date(iso), true), expected)
+    })
+  }
 })
 
 const { findMergeCandidates, approveAndMerge } = require('./automerge')
@@ -491,10 +506,10 @@ function fakeCore() {
 
 const scheduled = { repo: { owner: 'navikt', repo: 'app' }, eventName: 'schedule' }
 
-async function find(pulls, { now = TUESDAY, context = scheduled, ...options } = {}) {
+async function find(pulls, { now = TUESDAY, context = scheduled, nightly, ...options } = {}) {
   const fake = fakeGitHub({ pulls, ...options })
   const core = fakeCore()
-  await findMergeCandidates({ github: fake.actions, context, core, now })
+  await findMergeCandidates({ github: fake.actions, context, core, now, nightly })
   return { writes: fake.writes, core, candidates: JSON.parse(core.outputs.candidates) }
 }
 
@@ -583,6 +598,11 @@ describe('findMergeCandidates', () => {
     assert.deepEqual(candidates, [{ number: 1, headSha: HEAD }])
   })
 
+  it('skips a delayed scheduled run with nightly enabled', async () => {
+    const { candidates } = await find([dependabotPr()], { now: TUESDAY, nightly: true })
+    assert.deepEqual(candidates, [])
+  })
+
   const other = 'c'.repeat(40)
   const moved = 'd'.repeat(40)
   const wasRemoved = 'removed from the merge queue'
@@ -669,10 +689,10 @@ describe('findMergeCandidates', () => {
 describe('approveAndMerge', () => {
   const candidate = [{ number: 1, headSha: HEAD }]
 
-  async function run(pulls, candidates, { appSlug = 'teamesyfo-automerge', context = scheduled, getTime = () => TUESDAY, ...options } = {}) {
+  async function run(pulls, candidates, { appSlug = 'teamesyfo-automerge', context = scheduled, getTime = () => TUESDAY, nightly, ...options } = {}) {
     const fake = fakeGitHub({ pulls, ...options })
     const core = fakeCore()
-    await approveAndMerge({ github: fake.actions, appGithub: fake.app, appSlug, context, core, candidates, getTime })
+    await approveAndMerge({ github: fake.actions, appGithub: fake.app, appSlug, context, core, candidates, getTime, nightly })
     return { writes: fake.writes, core }
   }
 
@@ -723,6 +743,36 @@ describe('approveAndMerge', () => {
       assert.equal(writes.enqueues.length, expectedApprovals)
     })
   }
+
+  const beforeSeven = new Date('2026-11-24T05:59:59Z')
+  const seven = new Date('2026-11-24T06:00:00Z')
+
+  it('stops before approval when a nightly run reaches 07:00 after selection', async () => {
+    const pull = dependabotPr()
+    const { candidates } = await find([pull], { now: beforeSeven, nightly: true })
+    assert.deepEqual(candidates, candidate)
+    const { writes } = await run([pull], candidates, { getTime: () => seven, nightly: true })
+    assert.deepEqual(writes.approvals, [])
+    assert.deepEqual(writes.enqueues, [])
+  })
+
+  it('withdraws the approval when 07:00 arrives before the queue request', async () => {
+    const times = [beforeSeven, seven]
+    const { writes } = await run([dependabotPr()], candidate, { getTime: () => times.shift(), nightly: true })
+    assert.equal(writes.approvals.length, 1)
+    assert.deepEqual(writes.dismissals, [{ by: ACTIONS, number: 1, review_id: 100 }])
+    assert.deepEqual(writes.enqueues, [])
+  })
+
+  it('allows an explicit manual run on a Saturday morning with nightly enabled', async () => {
+    const pull = dependabotPr()
+    const context = { ...scheduled, eventName: 'workflow_dispatch' }
+    const { candidates } = await find([pull], { context, now: SATURDAY, nightly: true })
+    assert.deepEqual(candidates, candidate)
+    const { writes } = await run([pull], candidates, { context, getTime: () => SATURDAY, nightly: true })
+    assert.equal(writes.approvals.length, 1)
+    assert.equal(writes.enqueues.length, 1)
+  })
 
   for (const [name, overrides] of [
     ['a PR opened by a maintainer', { user: { login: 'maintainer' } }],

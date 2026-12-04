@@ -1,0 +1,54 @@
+# frozen_string_literal: true
+
+require "minitest/autorun"
+require "json"
+require "tmpdir"
+require_relative "registry-packages"
+
+class RegistryPackagesTest < Minitest::Test
+  def test_only_exact_private_specs_enter_the_authenticated_step
+    lock = {
+      "packages" => {
+        "@navikt/example@2.0.0" => { "resolution" => { "tarball" => "https://example.invalid/override" } },
+        "@navikt/example@2.0.1-rc.1" => {},
+        "@nais/apm@1.2.3" => {},
+        "public@1.0.0" => {},
+        "@other/package@1.0.0" => {}
+      },
+      "snapshots" => { "@navikt/not-a-package@1.0.0" => {} }
+    }
+    assert_equal %w[@navikt/example@2.0.0 @navikt/example@2.0.1-rc.1 @nais/apm@1.2.3], registry_packages(lock.to_yaml)
+  end
+
+  def test_rejects_ranges_urls_and_extra_command_arguments
+    ["latest", "^1.2.3", "1.2.3-01", "1.2.9007199254740992", "1.2.3 --registry=other", "1.2.3\n--offline",
+     "https://example.invalid/file.tgz", "file:../something", "1.2.3(foo@4)"].each do |version|
+      lock = { "packages" => { "@navikt/example@#{version}" => {} } }
+      assert_raises(RuntimeError) { registry_packages(lock.to_yaml) }
+    end
+  end
+
+  def test_rejects_yaml_objects_and_aliases
+    assert_raises(Psych::DisallowedClass) { registry_packages("packages: !ruby/object:Object {}") }
+    assert_raises(Psych::Exception) { registry_packages("other: &source {}\npackages: *source") }
+  end
+
+  def test_prefetch_preserves_the_registry_timestamps_for_both_versions
+    Dir.mktmpdir do |dir|
+      File.write("#{dir}/packages", "@navikt/example@1.0.0\n@navikt/example@2.0.0\n")
+      File.write("#{dir}/corepack", "#!/bin/sh\nexit 0\n")
+      File.write("#{dir}/curl", <<~'SH')
+        #!/bin/sh
+        for url do :; done
+        test "$url" = 'https://npm.pkg.github.com/@navikt%2Fexample' || exit 1
+        echo '{"name":"@navikt/example","time":{"1.0.0":"2024-01-01T00:00:00Z","2.0.0":"2026-12-04T00:00:00Z"}}'
+      SH
+      File.chmod(0o755, "#{dir}/corepack", "#{dir}/curl")
+      env = { "PATH" => "#{dir}:#{ENV.fetch("PATH")}", "NPM_AUTH_TOKEN" => "fixture", "pnpm_config_cache_dir" => dir }
+      assert system(env, "bash", File.join(__dir__, "prefetch-pnpm.sh"), chdir: dir)
+      file = "#{dir}/v11/metadata-full/npm.pkg.github.com/@navikt/example.jsonl"
+      _, metadata = File.readlines(file, chomp: true)
+      assert_equal({ "1.0.0" => "2024-01-01T00:00:00Z", "2.0.0" => "2026-12-04T00:00:00Z" }, JSON.parse(metadata)["time"])
+    end
+  end
+end

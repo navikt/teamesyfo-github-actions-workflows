@@ -47,6 +47,15 @@ merge_group_guard = /github\.event_name\s*!=\s*(['"])merge_group\1/
 queue_branch_guard = /!\s*startsWith\(\s*github\.ref\s*,\s*(['"])refs\/heads\/gh-readonly-queue\/\1\s*\)/
 publication_input_guard = /inputs\.publish-artifacts\s*==\s*(['"])true\1/
 
+on = workflow.fetch("on") { workflow.fetch(true) }
+deploy_dev = on.fetch("workflow_call").fetch("inputs").fetch("deploy-dev")
+raise "Existing callers must keep their dev deployments" unless deploy_dev.fetch("type") == "boolean" && deploy_dev.fetch("default") == true
+
+["build-dev artifact publication", "deploy-dev job"].each do |label|
+  gate = expression(queue_gates.fetch(label), label)
+  raise "#{label} must honor deploy-dev" unless gate.match?(/\Ainputs\.deploy-dev\s*&&/)
+end
+
 queue_gates.each do |label, value|
   gate = expression(value, label)
   raise "#{label} does not block merge_group" unless gate.match?(merge_group_guard)

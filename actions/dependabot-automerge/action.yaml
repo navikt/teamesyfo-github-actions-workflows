@@ -5,6 +5,10 @@ description: >-
   See docs/dependabot-automerge.md.
 
 inputs:
+  nightly:
+    description: "Limit scheduled approvals and queue entries to 02:00–06:59 Europe/Oslo."
+    required: false
+    default: 'false'
   app-private-key:
     description: "Private key for the teamesyfo-automerge GitHub App. Only the approve and merge step uses it."
     required: true
@@ -33,10 +37,11 @@ runs:
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       env:
         ACTION_PATH: ${{ github.action_path }}
+        NIGHTLY: ${{ inputs.nightly }}
       with:
         script: |
           const automerge = require(`${process.env.ACTION_PATH}/automerge.js`)
-          await automerge.findMergeCandidates({ github, context, core })
+          await automerge.findMergeCandidates({ github, context, core, nightly: process.env.NIGHTLY === 'true' })
 
     # The App approves, so its approval counts as the required review. It also
     # merges, because GITHUB_TOKEN can neither add pull requests to a merge
@@ -61,6 +66,7 @@ runs:
         APP_TOKEN: ${{ steps.app-token.outputs.token }}
         APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
         CANDIDATES: ${{ steps.find.outputs.candidates }}
+        NIGHTLY: ${{ inputs.nightly }}
       with:
         script: |
           const automerge = require(`${process.env.ACTION_PATH}/automerge.js`)
@@ -71,4 +77,5 @@ runs:
             context,
             core,
             candidates: JSON.parse(process.env.CANDIDATES),
+            nightly: process.env.NIGHTLY === 'true',
           })
