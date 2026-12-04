@@ -255,8 +255,12 @@ jobs:
     # CI-instruksen leser draft-statusen, så den venter på draft-jobben.
     needs: [activation, validated, agent, detection, head_guard, safe_outputs, draft]
     detection-gate: status-only
-    # Agenten kjører bare når pre-activation har validert pr-number.
-    if: always() && needs.agent.result != 'skipped'
+    # Agenten kjører bare når pre-activation har validert pr-number. Er
+    # kjøringen avbrutt, hopper jobben over. Med always() ville den startet
+    # likevel, og !cancelled() på et steg er da sann, så PR-en fikk en
+    # reservekommentar og etiketten. En agent som feiler, gir fortsatt
+    # reservekommentar og etikett.
+    if: ${{ !cancelled() && needs.agent.result != 'skipped' }}
     runs-on: ubuntu-latest
     permissions:
       actions: write
