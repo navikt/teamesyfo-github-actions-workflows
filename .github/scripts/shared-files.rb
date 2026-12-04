@@ -100,7 +100,7 @@ module SharedFiles
       next false unless rule.is_a?(Hash) && File.fnmatch(rule["dependency-name"].to_s, TYPES_NODE)
 
       types = rule["update-types"]
-      (types.nil? && rule["versions"].nil?) || (types.is_a?(Array) && types.include?(SEMVER_MAJOR))
+      (!rule.key?("update-types") && !rule.key?("versions")) || (types.is_a?(Array) && types.include?(SEMVER_MAJOR))
     end
   end
 
@@ -368,8 +368,8 @@ module SharedFiles
         end
         raise Error, "branchen #{ROLLOUT_BRANCH} endret seg mens PR-en ble åpnet, så PR-en er lukket. Rydd opp manuelt."
       end
-      unless open_pulls(repo).map { |open| open["number"] } == [created["number"]]
-        raise Error, "flere PR-er fra #{ROLLOUT_BRANCH} ble åpnet samtidig. Sjekk branchen og PR-ene manuelt."
+      unless sole_owned_pull?(repo, name, created["number"], snapshot.branch, commit)
+        raise Error, "PR-ene fra #{ROLLOUT_BRANCH} endret seg mens PR-en ble åpnet. Sjekk branchen og PR-ene manuelt."
       end
       "åpnet PR"
     end
@@ -401,11 +401,11 @@ module SharedFiles
       # The pull requests can change while the commit is made. GitHub cannot
       # tie the ref update to them, so they are checked right before it, and
       # again after it, when a change can only be reported.
-      unless sole_owned_pull?(repo, name, pull, base)
+      unless sole_owned_pull?(repo, name, pull["number"], base, head)
         raise Error, "PR-ene fra #{ROLLOUT_BRANCH} endret seg, så branchen er ikke endret. Rydd opp manuelt."
       end
       move_branch(repo, commit)
-      unless sole_owned_pull?(repo, name, pull, base)
+      unless sole_owned_pull?(repo, name, pull["number"], base, commit)
         raise Error, "PR-ene fra #{ROLLOUT_BRANCH} endret seg mens branchen ble oppdatert. Sjekk branchen og PR-ene manuelt."
       end
       "oppdaterte PR-en"
@@ -421,11 +421,12 @@ module SharedFiles
         SharedFiles.hash_dig(pull, "head", "repo", "full_name") == "#{OWNER}/#{name}"
     end
 
-    # True when the pull request is still the only open one from the branch
-    # and still belongs to the rollout.
-    def sole_owned_pull?(repo, name, pull, base)
+    # True when the pull request is the only open one from the branch, still
+    # belongs to the rollout and has head as its head commit.
+    def sole_owned_pull?(repo, name, number, base, head)
       pulls = open_pulls(repo)
-      pulls.length == 1 && pulls.first["number"] == pull["number"] && owned_pull?(pulls.first, name, base)
+      pulls.length == 1 && pulls.first["number"] == number && owned_pull?(pulls.first, name, base) &&
+        SharedFiles.hash_dig(pulls.first, "head", "sha") == head
     end
 
     # GitHub lists at most 300 files in a comparison, so a longer list is

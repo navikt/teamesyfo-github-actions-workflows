@@ -2,6 +2,7 @@
 
 require "minitest/autorun"
 require "tempfile"
+require "uri"
 require_relative "shared-files"
 
 # Answers GET requests from a fixed map and records every write. Like
@@ -11,7 +12,9 @@ require_relative "shared-files"
 class FakeGitHub
   attr_reader :writes, :refs, :responses
 
-  def initialize(responses, refs: {}, ancestors: {})
+  # author is the login that pull requests created through the fake get.
+  def initialize(responses, refs: {}, ancestors: {}, author: nil)
+    @author = author
     @responses = responses
     @refs = refs
     @ancestors = ancestors
@@ -40,7 +43,15 @@ class FakeGitHub
     generated = created && { "ahead_by" => 1, "files" => @changed[created].map { |file| { "filename" => file } } }
     response = @responses.fetch(path) { generated }
     @after_get&.call(path)
-    response
+    response.is_a?(Array) ? response.map { |item| with_current_head(item) } : response
+  end
+
+  # A pull request's head is the current tip of its branch.
+  def with_current_head(item)
+    ref = item.is_a?(Hash) && item.dig("head", "ref")
+    return item unless ref && @refs.key?(ref)
+
+    item.merge("head" => item["head"].merge("sha" => @refs[ref]))
   end
 
   def write(method, path, body)
@@ -65,7 +76,11 @@ class FakeGitHub
 
       @refs[branch] = body["sha"]
     elsif path.end_with?("/pulls")
-      response = { "number" => 9, "head" => { "sha" => @refs[body["head"]] } }
+      response = { "number" => 9, "user" => { "login" => @author }, "base" => { "ref" => body["base"] },
+                   "head" => { "ref" => body["head"], "sha" => @refs[body["head"]],
+                               "repo" => { "full_name" => path[%r{/repos/([^/]+/[^/]+)/}, 1] } } }
+      list = "#{path}?state=open&head=navikt:#{URI.encode_www_form_component(body['head'])}"
+      @responses[list] = Array(@responses[list]) + [response]
     end
     @writes << [method, path, body]
     @after_write&.call(method, path)
@@ -161,6 +176,7 @@ class SharedFilesViolationsTest < Minitest::Test
     cases = {
       "no ignore" => [npm.call(nil), [missing]],
       "other ignore" => [npm.call([{ "dependency-name" => "react" }]), [missing]],
+      "blank update-types" => [npm.call([major.merge("update-types" => nil)]), [missing]],
       "major as a string" => [npm.call([major.merge("update-types" => "version-update:semver-major")]), [missing]],
       "minor only" => [npm.call([major.merge("update-types" => ["version-update:semver-minor"])]), [missing]],
       "major" => [npm.call([major]), []],
@@ -308,12 +324,12 @@ class SharedFilesRolloutTest < Minitest::Test
       responses["#{REPO}/compare/abc123...#{branch}"] = compare
     end
     ancestors = branch && compare["ahead_by"] == 0 ? { "abc123" => [branch] } : {}
-    FakeGitHub.new(responses, refs: { BRANCH => pull ? "p1" : branch }, ancestors: ancestors)
+    FakeGitHub.new(responses, refs: { BRANCH => pull ? "p1" : branch }, ancestors: ancestors, author: APP)
   end
 
-  def pull(user: APP)
-    { "number" => 7, "user" => { "login" => user }, "base" => { "ref" => "main" },
-      "head" => { "sha" => "p1", "repo" => { "full_name" => "navikt/example" } } }
+  def pull(user: APP, number: 7, base: "main")
+    { "number" => number, "user" => { "login" => user }, "base" => { "ref" => base },
+      "head" => { "ref" => BRANCH, "sha" => "p1", "repo" => { "full_name" => "navikt/example" } } }
   end
 
   def rollout(github, apply: true)
@@ -333,7 +349,6 @@ class SharedFilesRolloutTest < Minitest::Test
 
   def test_an_outdated_repository_gets_a_pull_request_with_only_the_template
     github = repository("# Old\n")
-    github.after_write { |_method, path| github.responses[PULLS] = [{ "number" => 9 }] if path.end_with?("/pulls") }
     assert_equal "åpnet PR", rollout(github)
 
     assert_equal [%w[POST /git/trees], %w[POST /git/commits], %w[POST /git/refs], %w[POST /pulls]], calls(github)
@@ -366,7 +381,6 @@ class SharedFilesRolloutTest < Minitest::Test
 
   def test_a_leftover_branch_that_main_contains_moves_forward
     github = repository("# Old\n", branch: "old1", compare: compare(ahead_by: 0))
-    github.after_write { |_method, path| github.responses[PULLS] = [{ "number" => 9 }] if path.end_with?("/pulls") }
     assert_equal "åpnet PR", rollout(github)
     assert_equal ["PATCH", "/git/refs/heads/#{BRANCH}"], calls(github)[2]
     assert_equal false, github.writes[2].last.fetch("force")
@@ -399,7 +413,6 @@ class SharedFilesRolloutTest < Minitest::Test
 
   def test_the_commit_is_built_on_the_checked_default_branch
     github = repository("# Old\n")
-    github.after_write { |_method, path| github.responses[PULLS] = [{ "number" => 9 }] if path.end_with?("/pulls") }
     github.after_get do |path|
       github.responses["#{REPO}/git/ref/heads/main"] = { "object" => { "sha" => "zzz" } } if path.include?("/git/trees/")
     end
@@ -440,7 +453,7 @@ class SharedFilesRolloutTest < Minitest::Test
   def test_pull_requests_that_change_during_the_update_are_reported
     github = repository("# Old\n", pull: pull, pull_content: "# Older\n")
     github.after_write do |method, _path|
-      github.responses[PULLS] = [pull, pull(user: "someone").merge("number" => 8)] if method == "PATCH"
+      github.responses[PULLS] = [pull, pull(user: "someone", number: 8)] if method == "PATCH"
     end
     error = assert_raises(SharedFiles::Error) { rollout(github) }
     assert_match(/Sjekk branchen og PR-ene manuelt/, error.message)
@@ -457,15 +470,35 @@ class SharedFilesRolloutTest < Minitest::Test
   def test_another_pull_request_opened_with_the_new_one_is_reported
     github = repository("# Old\n")
     github.after_write do |_method, path|
-      github.responses[PULLS] = [{ "number" => 9 }, { "number" => 10 }] if path.end_with?("/pulls")
+      github.responses[PULLS] += [pull(number: 10)] if path.end_with?("/pulls")
     end
+    error = assert_raises(SharedFiles::Error) { rollout(github) }
+    assert_match(/Sjekk branchen og PR-ene manuelt/, error.message)
+  end
+
+  def test_a_pull_request_whose_head_or_base_changes_after_the_update_is_reported
+    cases = {
+      "push after the update" => ->(github) { github.refs[BRANCH] = "intruder" },
+      "new base" => ->(github) { github.responses[PULLS] = [pull(base: "other")] },
+    }
+    cases.each do |name, change|
+      github = repository("# Old\n", pull: pull, pull_content: "# Older\n")
+      github.after_write { |method, _path| change.call(github) if method == "PATCH" }
+      error = assert_raises(SharedFiles::Error, name) { rollout(github) }
+      assert_match(/Sjekk branchen og PR-ene manuelt/, error.message, name)
+    end
+  end
+
+  def test_a_push_after_the_new_pull_request_is_opened_is_reported
+    github = repository("# Old\n")
+    github.after_write { |_method, path| github.refs[BRANCH] = "intruder" if path.end_with?("/pulls") }
     error = assert_raises(SharedFiles::Error) { rollout(github) }
     assert_match(/Sjekk branchen og PR-ene manuelt/, error.message)
   end
 
   def test_a_branch_shared_by_several_pull_requests_is_never_changed
     github = repository("# Old\n", pull: pull, pull_content: "# Older\n")
-    github.responses[PULLS] = [pull, pull(user: "someone").merge("number" => 8)]
+    github.responses[PULLS] = [pull, pull(user: "someone", number: 8)]
     error = assert_raises(SharedFiles::Error) { rollout(github) }
     assert_match(/flere åpne PR-er/, error.message)
     assert_empty github.writes
