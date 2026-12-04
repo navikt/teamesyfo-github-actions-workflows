@@ -7,9 +7,10 @@
 #   ruby .github/scripts/shared-files.rb rollout [--apply] [--repositories a,b]
 #   ruby .github/scripts/shared-files.rb list [--repositories a,b]
 #
-# Reads the token from GH_TOKEN. check exits 1 when a repository breaks a rule
-# or cannot be read. rollout changes nothing without --apply. list prints the
-# selected repository names, separated by commas, and needs no token.
+# check and rollout read the token from GH_TOKEN, and rollout reads the slug of
+# the GitHub App that owns its pull requests from APP_SLUG. check exits 1 when
+# a repository breaks a rule or cannot be read. rollout changes nothing without
+# --apply. list prints the selected repository names, separated by commas.
 
 require "json"
 require "net/http"
@@ -35,6 +36,13 @@ module SharedFiles
 
   class Error < StandardError; end
 
+  # rule names the broken rule. message may quote the repository's files, so
+  # it is shown only for public repositories.
+  Violation = Struct.new(:rule, :message)
+
+  # The default branch and the files of one repository that the checks need.
+  Snapshot = Struct.new(:branch, :files, :public)
+
   module_function
 
   def wanted?(path)
@@ -53,13 +61,11 @@ module SharedFiles
     result
   end
 
-  # The managed file must equal the template wherever it exists, and must
-  # exist in every repository that Dependabot updates.
   def managed_file_violation(files, template:)
-    if files.key?(TARGET)
-      "`#{TARGET}` avviker fra malen." unless files[TARGET] == template
-    elsif DEPENDABOT_PATHS.any? { |path| files.key?(path) }
-      "`#{TARGET}` mangler."
+    if !files.key?(TARGET)
+      Violation.new("managed-file", "`#{TARGET}` mangler.")
+    elsif files[TARGET] != template
+      Violation.new("managed-file", "`#{TARGET}` avviker fra malen.")
     end
   end
 
@@ -70,10 +76,11 @@ module SharedFiles
            .reject { |update| ignores_types_node_major?(update) }
            .map do |update|
       directories = Array(update["directories"] || update["directory"]).map { |dir| "`#{dir}`" }.join(", ")
-      "`#{path}`: npm-oppdateringen for #{directories} ignorerer ikke major-versjoner av `#{TYPES_NODE}`."
+      Violation.new("dependabot-types-node",
+                    "`#{path}`: npm-oppdateringen for #{directories} ignorerer ikke major-versjoner av `#{TYPES_NODE}`.")
     end
-  rescue Psych::Exception => e
-    ["`#{path}` kan ikke leses som YAML: #{e.message}"]
+  rescue Psych::Exception
+    [Violation.new("dependabot-types-node", "`#{path}` kan ikke leses som YAML.")]
   end
 
   def ignores_types_node_major?(update)
@@ -88,17 +95,21 @@ module SharedFiles
   # Biome 2.6 formats Markdown and turns `*` in front matter globs into `_`.
   def biome_violations(path, content)
     config = JSON.parse(strip_jsonc(content))
-    return [] unless config.is_a?(Hash)
-    return [] if config.dig("markdown", "formatter", "enabled") == false
+    return [] if hash_dig(config, "markdown", "formatter", "enabled") == false
 
-    includes = config.dig("files", "includes")
+    includes = hash_dig(config, "files", "includes")
     return [] if includes.is_a?(Array) && (includes & MARKDOWN_EXCLUDES).any?
 
-    ["`#{path}`: `files.includes` mangler `!**/*.md`, så Biome kan ødelegge globber i Markdown-frontmatter."]
+    [Violation.new("biome-markdown",
+                   "`#{path}`: `files.includes` mangler `!**/*.md`, så Biome kan ødelegge globber i Markdown-frontmatter.")]
   rescue JSON::ParserError
-    # The parser message quotes the file, and the summary of this public
-    # repository must not show content from internal repositories.
-    ["`#{path}` kan ikke leses som JSON."]
+    [Violation.new("biome-markdown", "`#{path}` kan ikke leses som JSON.")]
+  end
+
+  # Like Hash#dig, but gives nil instead of raising when a value on the way is
+  # not an object.
+  def hash_dig(value, *keys)
+    keys.reduce(value) { |current, key| current.is_a?(Hash) ? current[key] : nil }
   end
 
   # Removes the comments and trailing commas that Biome accepts.
@@ -137,16 +148,17 @@ module SharedFiles
     front = content[/\A---\r?\n(.*?)^---[ \t]*\r?$/m, 1]
     data = front && YAML.safe_load(front, aliases: false)
     value = data.is_a?(Hash) ? data["applyTo"] : nil
-    return ["`#{path}` mangler `applyTo`."] unless value.is_a?(String) && !value.strip.empty?
+    return [Violation.new("apply-to", "`#{path}` mangler `applyTo`.")] unless value.is_a?(String) && !value.strip.empty?
 
-    invalid = value.split(",").map(&:strip).select do |glob|
+    invalid = value.split(",", -1).map(&:strip).select do |glob|
       glob.empty? || glob.include?("\\") || glob.split("/").any? { |segment| segment.start_with?("_.") }
     end
     return [] if invalid.empty?
 
-    ["`#{path}`: ugyldige globber i `applyTo`: #{invalid.map { |glob| "`#{glob}`" }.join(', ')}."]
-  rescue Psych::Exception => e
-    ["`#{path}`: frontmatter kan ikke leses som YAML: #{e.message}"]
+    globs = invalid.uniq.map { |glob| glob.empty? ? "(tom)" : "`#{glob}`" }.join(", ")
+    [Violation.new("apply-to", "`#{path}`: ugyldige globber i `applyTo`: #{globs}.")]
+  rescue Psych::Exception
+    [Violation.new("apply-to", "`#{path}`: frontmatter kan ikke leses som YAML.")]
   end
 
   def repositories
@@ -159,83 +171,134 @@ module SharedFiles
     names
   end
 
+  # Returns the names in the manifest, or the selected ones when all of them
+  # are in the manifest.
+  def select_repositories(selected)
+    names = repositories
+    return names if selected.empty?
+
+    unknown = selected - names
+    raise Error, "ikke i #{MANIFEST}: #{unknown.join(', ')}" unless unknown.empty?
+
+    selected.uniq
+  end
+
   def template
     File.read(File.join(ROOT, TEMPLATE))
   end
 
   def decode(blob)
-    raise Error, "ukjent koding av fil" unless blob && blob["encoding"] == "base64"
+    raise Error, "ukjent koding av fil" unless blob.is_a?(Hash) && blob["encoding"] == "base64"
 
-    blob["content"].unpack1("m").force_encoding(Encoding::UTF_8)
+    blob["content"].to_s.unpack1("m").force_encoding(Encoding::UTF_8)
+  end
+
+  def escape(ref)
+    URI.encode_www_form_component(ref)
   end
 
   # Reads the files that the checks need from the default branch. Returns nil
   # for an archived repository.
-  def fetch_files(github, name)
+  def fetch_snapshot(github, name)
     repo = "/repos/#{OWNER}/#{name}"
     info = github.get(repo) or raise Error, "fant ikke repoet, eller tokenet har ikke tilgang"
     return nil if info["archived"]
 
     branch = info.fetch("default_branch")
-    tree = github.get("#{repo}/git/trees/#{URI.encode_www_form_component(branch)}?recursive=1")
-    raise Error, "fant ikke default-branchen #{branch}" unless tree
+    tree = github.get("#{repo}/git/trees/#{escape(branch)}?recursive=1")
+    raise Error, "fant ikke default-branchen" unless tree
     raise Error, "fillisten er for stor" if tree["truncated"]
 
     blobs = tree.fetch("tree").select { |entry| entry["type"] == "blob" && wanted?(entry["path"]) }
     files = blobs.map { |entry| [entry["path"], decode(github.get("#{repo}/git/blobs/#{entry['sha']}"))] }.to_h
-    [branch, files]
+    Snapshot.new(branch, files, info["visibility"] == "public" && info["private"] == false)
   end
 
   # Opens or updates one pull request per repository that replaces the managed
-  # file with the template. It writes no other file.
+  # file with the template. It writes no other file, and it only reuses a
+  # branch or pull request whose commits all come from the App and change only
+  # the managed file.
   class Rollout
-    def initialize(github, template:, source:)
+    def initialize(github, template:, source:, app_login:)
+      raise Error, "APP_SLUG er tom" if app_login.to_s.empty? || app_login == "[bot]"
+
       @github = github
       @template = template
       @source = source
+      @app_login = app_login
     end
 
     def run(name, apply:)
       repo = "/repos/#{OWNER}/#{name}"
-      branch, files = SharedFiles.fetch_files(@github, name)
-      return "arkivert" unless files
-      return "à jour" unless SharedFiles.managed_file_violation(files, template: @template)
+      snapshot = SharedFiles.fetch_snapshot(@github, name)
+      return "arkivert" unless snapshot
+      return "à jour" unless SharedFiles.managed_file_violation(snapshot.files, template: @template)
 
-      pull = Array(@github.get("#{repo}/pulls?state=open&head=#{OWNER}:#{ROLLOUT_BRANCH}")).first
-      return update_pull(repo, pull, apply) if pull
+      pull = Array(@github.get("#{repo}/pulls?state=open&head=#{OWNER}:#{SharedFiles.escape(ROLLOUT_BRANCH)}")).first
+      return update_pull(repo, name, pull, snapshot.branch, apply) if pull
+
+      base = @github.get("#{repo}/git/ref/heads/#{SharedFiles.escape(snapshot.branch)}")
+      raise Error, "fant ikke default-branchen" unless base
+
+      base_sha = base.fetch("object").fetch("sha")
+      existing = @github.get("#{repo}/git/ref/heads/#{ROLLOUT_BRANCH}")
+      if existing && !owned_changes?(@github.get("#{repo}/compare/#{base_sha}...#{existing.fetch('object').fetch('sha')}"))
+        raise Error, "branchen #{ROLLOUT_BRANCH} har endringer som ikke kommer fra utrullingen. Rydd opp manuelt."
+      end
       return "ville åpnet PR" unless apply
 
-      head = @github.get("#{repo}/git/ref/heads/#{URI.encode_www_form_component(branch)}")
-      raise Error, "fant ikke #{branch}" unless head
-
-      sha = head.fetch("object").fetch("sha")
-      # The branch belongs to the rollout. Without an open pull request it is
-      # reset to the default branch.
-      if @github.get("#{repo}/git/ref/heads/#{ROLLOUT_BRANCH}")
-        @github.write("PATCH", "#{repo}/git/refs/heads/#{ROLLOUT_BRANCH}", "sha" => sha, "force" => true)
+      # The branch has only rollout commits, or none, so resetting it loses
+      # nothing.
+      if existing
+        @github.write("PATCH", "#{repo}/git/refs/heads/#{ROLLOUT_BRANCH}", "sha" => base_sha, "force" => true)
       else
-        @github.write("POST", "#{repo}/git/refs", "ref" => "refs/heads/#{ROLLOUT_BRANCH}", "sha" => sha)
+        @github.write("POST", "#{repo}/git/refs", "ref" => "refs/heads/#{ROLLOUT_BRANCH}", "sha" => base_sha)
       end
       current = branch_file(repo)
       put_file(repo, current && current["sha"])
-      @github.write("POST", "#{repo}/pulls", "title" => title, "head" => ROLLOUT_BRANCH, "base" => branch, "body" => body)
+      @github.write("POST", "#{repo}/pulls",
+                    "title" => title, "head" => ROLLOUT_BRANCH, "base" => snapshot.branch, "body" => body)
       "åpnet PR"
     end
 
     private
 
-    def branch_file(repo)
-      @github.get("#{repo}/contents/#{TARGET}?ref=#{ROLLOUT_BRANCH}")
-    end
-
-    def update_pull(repo, pull, apply)
+    def update_pull(repo, name, pull, base, apply)
       number = pull.fetch("number")
+      unless owned_pull?(repo, name, pull, base)
+        raise Error, "PR ##{number} fra #{ROLLOUT_BRANCH} er ikke utrullingens. Rydd opp manuelt."
+      end
+
       current = branch_file(repo)
       return "PR ##{number} er allerede à jour" if current && SharedFiles.decode(current) == @template
       return "ville oppdatert PR ##{number}" unless apply
 
       put_file(repo, current && current["sha"])
       "oppdaterte PR ##{number}"
+    end
+
+    def owned_pull?(repo, name, pull, base)
+      SharedFiles.hash_dig(pull, "user", "login") == @app_login &&
+        SharedFiles.hash_dig(pull, "base", "ref") == base &&
+        SharedFiles.hash_dig(pull, "head", "repo", "full_name") == "#{OWNER}/#{name}" &&
+        owned_changes?(@github.get("#{repo}/compare/#{SharedFiles.escape(base)}...#{pull.fetch('head').fetch('sha')}"))
+    end
+
+    # compare is the comparison of the default branch with the rollout
+    # branch. GitHub lists at most 250 commits and 300 files, so a longer
+    # comparison is never treated as owned.
+    def owned_changes?(compare)
+      return false unless compare.is_a?(Hash)
+
+      commits = Array(compare["commits"])
+      files = Array(compare["files"])
+      compare["ahead_by"].to_i == commits.length && commits.length <= 250 && files.length < 300 &&
+        commits.all? { |commit| SharedFiles.hash_dig(commit, "author", "login") == @app_login } &&
+        files.all? { |file| file.is_a?(Hash) && file["filename"] == TARGET }
+    end
+
+    def branch_file(repo)
+      @github.get("#{repo}/contents/#{TARGET}?ref=#{SharedFiles.escape(ROLLOUT_BRANCH)}")
     end
 
     def put_file(repo, sha)
@@ -294,28 +357,38 @@ module SharedFiles
     rescue JSON::ParserError
       raise Error, "#{req.method} #{req.path}: svaret er ikke JSON"
     rescue IOError, SystemCallError, Timeout::Error, OpenSSL::SSL::SSLError => e
-      raise Error, "#{req.method} #{req.path}: #{e.class}: #{e.message}"
+      raise Error, "#{req.method} #{req.path}: #{e.class}"
     end
   end
 
   module_function
 
-  def check(github, names)
-    template = self.template
+  # The output goes to the log and job summary of a public repository, so a
+  # repository that is not public gets only the names of the broken rules.
+  def check(github, names, template: self.template)
     failed = false
     lines = ["## Delte filer", ""]
     names.each do |name|
       begin
-        _branch, files = fetch_files(github, name)
-        found = files ? violations(files, template: template) : []
-        lines << if files.nil? then "- ⏭️ #{name} er arkivert"
-                 elsif found.empty? then "- ✅ #{name}"
-                 else "- ❌ #{name}"
-                 end
-        found.each { |message| lines << "  - #{message}" }
+        snapshot = fetch_snapshot(github, name)
+        if snapshot.nil?
+          lines << "- ⏭️ #{name} er arkivert"
+          next
+        end
+
+        found = violations(snapshot.files, template: template)
+        lines << (found.empty? ? "- ✅ #{name}" : "- ❌ #{name}")
+        if snapshot.public
+          found.each { |violation| lines << "  - #{violation.message}" }
+        else
+          found.map(&:rule).uniq.each { |rule| lines << "  - regel `#{rule}` (detaljer vises ikke for repoer som ikke er offentlige)" }
+        end
         failed ||= found.any?
       rescue Error => e
         lines << "- ⚠️ #{name} kunne ikke sjekkes: #{e.message}"
+        failed = true
+      rescue StandardError => e
+        lines << "- ⚠️ #{name} kunne ikke sjekkes: #{e.class}"
         failed = true
       end
     end
@@ -323,10 +396,10 @@ module SharedFiles
     failed ? 1 : 0
   end
 
-  def rollout(github, names, apply:)
+  def rollout(github, names, apply:, app_login:)
     sha = ENV["GITHUB_SHA"].to_s
     sha = `git -C #{ROOT} rev-parse HEAD`.strip if sha.empty?
-    rollout = Rollout.new(github, template: template, source: "#{SELF}@#{sha}")
+    rollout = Rollout.new(github, template: template, source: "#{SELF}@#{sha}", app_login: app_login)
     failed = false
     lines = ["## Utrulling av #{File.basename(TARGET)}#{apply ? '' : ' (tørrkjøring)'}", ""]
     names.each do |name|
@@ -334,6 +407,9 @@ module SharedFiles
         lines << "- #{name}: #{rollout.run(name, apply: apply)}"
       rescue Error => e
         lines << "- ⚠️ #{name}: #{e.message}"
+        failed = true
+      rescue StandardError => e
+        lines << "- ⚠️ #{name}: #{e.class}"
         failed = true
       end
     end
@@ -356,24 +432,19 @@ module SharedFiles
       opts.on("--apply") { apply = true }
       opts.on("--repositories LIST") { |list| selected = list.split(/[\s,]+/).reject(&:empty?) }
     end.parse!(argv)
-    raise Error, "usage: shared-files.rb check|rollout|list [--apply] [--repositories a,b]" unless %w[check rollout list].include?(command)
+    unless %w[check rollout list].include?(command) && argv.empty?
+      raise Error, "usage: shared-files.rb check|rollout|list [--apply] [--repositories a,b]"
+    end
     raise Error, "--apply gjelder bare rollout" if apply && command != "rollout"
 
-    names = repositories
-    unless selected.empty?
-      unknown = selected - names
-      raise Error, "ikke i #{MANIFEST}: #{unknown.join(', ')}" unless unknown.empty?
-
-      names = selected
-    end
-
-    if command == "list"
+    names = select_repositories(selected)
+    case command
+    when "list"
       puts names.join(",")
-      return 0
+      0
+    when "check" then check(GitHub.new(ENV["GH_TOKEN"]), names)
+    else rollout(GitHub.new(ENV["GH_TOKEN"]), names, apply: apply, app_login: "#{ENV['APP_SLUG']}[bot]")
     end
-
-    github = GitHub.new(ENV["GH_TOKEN"])
-    command == "check" ? check(github, names) : rollout(github, names, apply: apply)
   end
 end
 

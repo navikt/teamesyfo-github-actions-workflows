@@ -45,15 +45,36 @@ jobs:
           persist-credentials: false
 
       # Validates the input against .github/shared-files.yaml, so the token
-      # only covers repositories that the manifest lists.
+      # only covers repositories that the manifest lists. An unknown name
+      # stops the job here, before any token exists.
       - name: Select repositories
         id: select
         env:
           REPOSITORIES: ${{ inputs.repositories }}
-        run: echo "names=$(ruby .github/scripts/shared-files.rb list --repositories "$REPOSITORIES")" >> "$GITHUB_OUTPUT"
+        run: |
+          names="$(ruby .github/scripts/shared-files.rb list --repositories "$REPOSITORIES")"
+          if [ -z "$names" ]; then
+            echo "::error::No repositories selected."
+            exit 1
+          fi
+          echo "names=$names" >> "$GITHUB_OUTPUT"
 
-      - name: Create an App token
-        id: app-token
+      # A dry run only reads, so it gets a read-only token.
+      - name: Create a read-only App token
+        id: read-token
+        if: ${{ !inputs.apply }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.SHARED_FILES_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SHARED_FILES_APP_PRIVATE_KEY }}
+          owner: navikt
+          repositories: ${{ steps.select.outputs.names }}
+          permission-contents: read
+          permission-pull-requests: read
+
+      - name: Create an App token that can open pull requests
+        id: write-token
+        if: ${{ inputs.apply }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.SHARED_FILES_APP_CLIENT_ID }}
@@ -65,7 +86,8 @@ jobs:
 
       - name: Roll out
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ steps.write-token.outputs.token || steps.read-token.outputs.token }}
+          APP_SLUG: ${{ steps.write-token.outputs.app-slug || steps.read-token.outputs.app-slug }}
           APPLY: ${{ inputs.apply }}
           REPOSITORIES: ${{ steps.select.outputs.names }}
         run: |
