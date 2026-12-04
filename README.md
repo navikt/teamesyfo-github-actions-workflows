@@ -32,6 +32,10 @@ Dette repoet samler reusable workflows og composite actions for Team eSyfo sine 
 | `actions/boot-jar-to-docker` | **Legacy!** Bygger `bootJar` og bygger Docker-image.                                                          |
 | `actions/npm-cached`         | **Legacy!** Setter opp Node.js og installerer `npm`-avhengigheter med cache.                                  |
 
+## Delte filer i teamets repoer
+
+[`shared-files-check.yaml`](.github/workflows/shared-files-check.yaml) sjekker hver uke at repoene i [`.github/shared-files.yaml`](.github/shared-files.yaml) har en byte-lik `dependency-updates.instructions.md` og følger reglene for `biome.json`, `dependabot.yml` og `applyTo`. [`shared-files-rollout.yaml`](.github/workflows/shared-files-rollout.yaml) åpner PR-er med malen når noen starter den manuelt. Se [docs/shared-files.md](docs/shared-files.md).
+
 ## Oppsettguider
 
 - [docs/next-app.md](docs/next-app.md) — oppsett for `next-app-v2.yaml`
@@ -40,6 +44,7 @@ Dette repoet samler reusable workflows og composite actions for Team eSyfo sine 
 - [docs/dependabot-automerge.md](docs/dependabot-automerge.md) — oppsett for `dependabot-automerge-v2.yaml` og migrering fra v1
 - [docs/dependabot-copilot-fix.md](docs/dependabot-copilot-fix.md) — pilot der Copilot retter Dependabot-PR-er som v2 overlater til et menneske
 - [docs/gradle-constraint-check.md](docs/gradle-constraint-check.md) — oppsett for `gradle-constraint-check.yaml`
+- [docs/shared-files.md](docs/shared-files.md) — avvikssjekk og utrulling av delte filer, og oppsett av GitHub-appen
 
 ## Versjoner
 

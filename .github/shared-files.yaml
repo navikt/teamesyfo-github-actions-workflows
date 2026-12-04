@@ -1,0 +1,34 @@
+# Repoer som avvikssjekken og utrullingen av delte filer gjelder.
+# Se docs/shared-files.md. Bare navn; eieren er alltid navikt.
+repositories:
+  - aktivitetskrav-backend
+  - aktivitetskrav-frontend
+  - bro-frontend
+  - dialogmote-frontend
+  - dinesykmeldte
+  - dinesykmeldte-backend
+  - dinesykmeldte-sidemeny
+  - esyfo-cli
+  - esyfo-mcp
+  - esyfo-microfrontends
+  - esyfo-narmesteleder
+  - esyfo-observability
+  - esyfo-pdfgen
+  - esyfovarsel
+  - flaggskipet
+  - lps-oppfolgingsplan-mottak
+  - lumi
+  - meroppfolging-backend
+  - meroppfolging-frontend
+  - narmesteleder-frontend
+  - oppfolgingsplan-lps-demo
+  - syfo-budstikka
+  - syfo-dokumentporten
+  - syfo-oppfolgingsplan-backend
+  - syfo-oppfolgingsplan-frontend
+  - syfojanitor-backend
+  - syfojanitor-frontend
+  - syfomotebehov
+  - sykepengedager-informasjon
+  - team-esyfo
+  - teamesyfo-github-actions-workflows

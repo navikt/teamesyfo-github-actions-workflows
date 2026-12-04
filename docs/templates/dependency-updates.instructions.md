@@ -4,9 +4,11 @@ excludeAgent: "cloud-agent"
 ---
 
 <!--
-  Template from navikt/teamesyfo-github-actions-workflows, adapted from
-  navikt/lumi. Copy it to .github/instructions/dependency-updates.instructions.md
-  in the consumer repository. See docs/dependabot-automerge.md.
+  Managed by navikt/teamesyfo-github-actions-workflows, adapted from
+  navikt/lumi. Do not edit this copy: a weekly check compares it byte for byte
+  with docs/templates/dependency-updates.instructions.md, and the rollout
+  replaces it. Put repository-specific rules in a separate .instructions.md
+  file with the same applyTo. See docs/shared-files.md.
 -->
 
 # Reviewing dependency updates

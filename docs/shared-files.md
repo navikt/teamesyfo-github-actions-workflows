@@ -1,0 +1,75 @@
+# Delte filer i teamets repoer
+
+Noen filer skal være like i alle teamets repoer. Dette repoet eier malen, sjekker hver uke at repoene følger den, og åpner PR-er når noen starter utrullingen. Alt annet i repoene er lokalt.
+
+Repoene står i [`.github/shared-files.yaml`](../.github/shared-files.yaml).
+
+## Hva som styres
+
+| Regel | Gjelder | Rettes av |
+|---|---|---|
+| `.github/instructions/dependency-updates.instructions.md` er byte-lik med [`docs/templates/dependency-updates.instructions.md`](templates/dependency-updates.instructions.md). | Repoer med `.github/dependabot.yml` eller `.yaml`, og repoer som har filen. | Utrullingen |
+| `biome.json` har `!**/*.md` i `files.includes`, eller `markdown.formatter.enabled: false`. Biome 2.6 formaterer Markdown og gjør `*` i frontmatter-globber om til `_`, slik at `**/*.gradle.kts` blir `**/_.gradle.kts`. | Repoer med `biome.json` eller `biome.jsonc`. | Repoet selv |
+| Hver `npm`-oppdatering i `dependabot.yml` ignorerer major-versjoner av `@types/node`, med `update-types: ["version-update:semver-major"]` eller uten `update-types` og `versions`. | Repoer med npm i Dependabot. | Repoet selv |
+| Hver `.github/instructions/**/*.instructions.md` har `applyTo`, og ingen glob har en del som begynner med `_.`, en tom glob eller `\`. | Alle repoene. | Repoet selv |
+
+Copilot code review leser bare instruksjonene i repoet til PR-en, fra head-branchen. Derfor må filen ligge i hvert repo, og den kan ikke arves fra et annet repo eller fra organisasjonen.
+
+## Lokale regler
+
+Ikke rediger `dependency-updates.instructions.md` i et repo. Avvikssjekken melder alle endringer, og neste utrulling overskriver dem. Legg repospesifikke regler i en egen fil, for eksempel `.github/instructions/<repo>-dependency-updates.instructions.md`, med `applyTo` for filene de gjelder. Copilot bruker alle instruksjonsfiler med `applyTo` som treffer. `lumi-dependency-updates.instructions.md` i navikt/lumi er et eksempel.
+
+## Avvikssjekken
+
+[`shared-files-check.yaml`](../.github/workflows/shared-files-check.yaml) kjører hver mandag, og når noen starter den manuelt på default-branchen. Den leser default-branchen i hvert repo og skriver avvikene i job summary. Jobben feiler når et repo har avvik eller ikke kan leses. Den skriver ingenting i repoene.
+
+Med GitHub-appen leser jobben med et token som bare har `contents: read`. Uten appen bruker den `GITHUB_TOKEN`, som bare kan lese offentlige repoer. Interne repoer, for eksempel `esyfo-mcp`, blir da meldt som at de ikke kunne sjekkes.
+
+## Utrullingen
+
+[`shared-files-rollout.yaml`](../.github/workflows/shared-files-rollout.yaml) kjører bare når noen starter den manuelt på default-branchen, og den trenger GitHub-appen.
+
+- Uten `apply` viser den bare hva den ville gjort.
+- `repositories` begrenser kjøringen til noen av repoene i manifestet.
+- For hvert repo der filen avviker eller mangler, åpner den én PR fra branchen `shared-files/dependency-updates-instructions` mot default-branchen. PR-en endrer bare `dependency-updates.instructions.md`.
+- Finnes det en åpen PR fra branchen, legger den en ny commit på den, eller lar den være når den allerede har malen. Uten åpen PR nullstilles branchen til default-branchen før den nye committen.
+- Den merger aldri, og den retter ikke de andre reglene.
+
+Slik endrer du malen:
+
+1. Endre `docs/templates/dependency-updates.instructions.md` i en PR, og merge den.
+2. Start **Shared files rollout** uten `apply`, og les summary.
+3. Start den igjen med `apply`.
+4. Review og merge PR-ene i repoene.
+
+En åpen Dependabot-PR får de nye instruksjonene først når Dependabot rebaser den. Se [docs/dependabot-automerge.md](dependabot-automerge.md).
+
+## Oppsett av GitHub-appen
+
+Appeieren kan gjenbruke en eksisterende app, for eksempel `teamesyfo-automerge`, eller lage en ny. Appen trenger:
+
+- **Repository permissions:**
+  - `Contents`: Read and write. Utrullingen lager branchen og committen.
+  - `Pull requests`: Read and write. Utrullingen åpner PR-en.
+  - `Metadata`: Read-only. Den er obligatorisk.
+- **Organization permissions:** ingen.
+- **Workflows:** ingen. Utrullingen skriver aldri i `.github/workflows/`.
+- **Installasjon:** på `navikt`, med tilgang til alle repoene i `.github/shared-files.yaml`, også dette repoet. Avvikssjekken melder at et repo uten tilgang ikke kunne sjekkes.
+
+Tokenet som jobbene lager, har bare de tilgangene jobben trenger. Avvikssjekken har `contents: read`. Utrullingen har `contents: write` og `pull-requests: write`, og bare for repoene den kjører for. Mangler appen tilgang til ett av dem, feiler utrullingen før den skriver noe.
+
+I dette repoet:
+
+1. Opprett miljøet `shared-files` i Settings -> Environments. Under **Deployment branches and tags** velger du **Selected branches and tags** og legger bare til default-branchen. Ikke legg til required reviewers, fordi avvikssjekken kjører etter tidsplan. Test miljøet slik [docs/dependabot-automerge.md](dependabot-automerge.md#quick-start) beskriver, før du legger inn nøkkelen. Kjører avvikssjekken før miljøet finnes, oppretter GitHub miljøet uten branchregler.
+2. Legg inn **miljøvariabelen** `SHARED_FILES_APP_CLIENT_ID` med appens client ID.
+3. Legg inn **miljøhemmeligheten** `SHARED_FILES_APP_PRIVATE_KEY` med en privat nøkkel for appen.
+
+## Kjøre lokalt
+
+```sh
+ruby .github/scripts/shared-files.test.rb
+GH_TOKEN=$(gh auth token) ruby .github/scripts/shared-files.rb check
+GH_TOKEN=$(gh auth token) ruby .github/scripts/shared-files.rb rollout --repositories bro-frontend
+```
+
+`rollout` skriver bare med `--apply`.

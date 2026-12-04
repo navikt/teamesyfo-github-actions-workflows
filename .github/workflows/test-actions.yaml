@@ -31,6 +31,9 @@ jobs:
       - name: Test dependabot-automerge
         run: node --test actions/dependabot-automerge/automerge.test.js
 
+      - name: Test shared-files
+        run: ruby .github/scripts/shared-files.test.rb
+
       - name: Test gradle-constraint-check
         run: node --test actions/gradle-constraint-check/constraint-check.test.js
 
