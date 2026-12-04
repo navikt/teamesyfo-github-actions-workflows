@@ -68,6 +68,26 @@ for case in pnpm:pnpm-lock.yaml npm:package-lock.json; do
   fi
 done
 
+# A hook that the repository itself has committed would run with the token.
+hook='require("fs").writeFileSync("hook-ran", ""); module.exports = {}'
+for setup in "pnpmfile:.pnpmfile.cjs" "pnpmfile:pnpmfile.mjs" "workspace:pnpm-workspace.yaml"; do
+  kind=${setup%%:*}
+  file=${setup#*:}
+  dir="$work/pnpm-$kind-${file//\//_}"
+  fixture pnpm "$dir"
+  case "$kind" in
+    pnpmfile) echo "$hook" > "$file" ;;
+    workspace) printf 'configDependencies:\n  some-config: "1.0.0+sha512-x"\n' > "$file" ;;
+  esac
+  git add -A
+  git -c user.name=test -c user.email=test@example.com commit -qm hook
+  remove_left_pad
+  if GITHUB_OUTPUT=/dev/null "$script" pnpm pnpm-lock.yaml > /dev/null 2>&1; then
+    fail "pnpm: lockfile.sh ran with a committed $file"
+  fi
+  [ ! -e hook-ran ] || fail "pnpm: the hook in $file ran"
+done
+
 if [ "$failures" -gt 0 ]; then
   echo "$failures failure(s)"
   exit 1

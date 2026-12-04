@@ -26,7 +26,7 @@ const edit = (change) => {
 describe('checkPackageJsonChange', () => {
   const allowed = [
     ['an unchanged file', json(BASE), { changed: false, removed: [], updated: [] }],
-    ['a change of formatting only', JSON.stringify(BASE), { changed: false, removed: [], updated: [] }],
+    ['a change of formatting only', JSON.stringify(BASE), { changed: true, removed: [], updated: [] }],
     [
       'a removed dependency',
       edit((p) => delete p.dependencies['analytics-types']),
@@ -112,6 +112,15 @@ describe('checkPackageJsonChange', () => {
       assert.ok(result.problems.length > 0, JSON.stringify(result))
     })
   }
+
+  // The workflow requires a lockfile for every changed package.json, so an
+  // empty section must not slip through as no change.
+  it('rejects a new empty dependency section', () => {
+    const base = json({ dependencies: { next: '^16.4.6' } })
+    const result = checkPackageJsonChange(base, json({ dependencies: { next: '^16.4.6' }, peerDependencies: {} }))
+    assert.deepEqual(result.problems, ['`peerDependencies` er ny'])
+    assert.equal(result.changed, true)
+  })
 
   it('rejects a new version of a dependency that is not from the registry', () => {
     const base = json({ dependencies: { internal: 'workspace:*', fork: 'github:navikt/fork#v1' } })

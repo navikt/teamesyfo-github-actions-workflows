@@ -110,9 +110,9 @@ function withoutSections(manifest) {
   return Object.fromEntries(Object.entries(manifest).filter(([key]) => !SECTIONS.includes(key)))
 }
 
-// Compares the package.json before and after the agent's change. Returns the
-// removed and updated dependencies as section.name, and the problems that make
-// the change unacceptable.
+// Compares the package.json before and after the agent's change. Returns
+// whether the file changed at all, the removed and updated dependencies as
+// section.name, and the problems that make the change unacceptable.
 function checkPackageJsonChange(baseText, nextText) {
   const problems = []
   const base = parse(baseText, 'Den opprinnelige', problems)
@@ -129,6 +129,10 @@ function checkPackageJsonChange(baseText, nextText) {
     // Only a missing section counts as empty. null is not an object.
     const before = Object.hasOwn(base, section) ? base[section] : {}
     const after = Object.hasOwn(next, section) ? next[section] : {}
+    if (!Object.hasOwn(base, section) && Object.hasOwn(next, section)) {
+      problems.push(`\`${section}\` er ny`)
+      continue
+    }
     if (!isPlainObject(before)) {
       problems.push(`\`${section}\` var ikke et objekt fra før`)
       continue
@@ -154,7 +158,6 @@ function checkPackageJsonChange(baseText, nextText) {
       }
     }
   }
-  result.changed = result.changed && (problems.length > 0 || result.removed.length > 0 || result.updated.length > 0)
   return result
 }
 

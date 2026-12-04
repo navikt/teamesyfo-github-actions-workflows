@@ -226,6 +226,8 @@ jobs:
       contents: read
     outputs:
       reason: ${{ steps.check.outputs.reason || steps.pin.outputs.reason || steps.apply.outputs.reason }}
+      # Innholdet agentens push skal ha. lockfile_push bygger bare oppå det.
+      trees: ${{ steps.apply.outputs.trees }}
     steps:
       - name: Hent agentens endringer
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -274,14 +276,23 @@ jobs:
             echo "patch $(git rev-parse HEAD)" >> /tmp/copilot-fix-tips
           fi
           touched=false
+          trees=
+          base_mode=$(git ls-tree "$base" -- package.json | cut -d' ' -f1)
           while read -r transport tip; do
+            trees="$trees $(git rev-parse "$tip^{tree}")"
             if ! git diff --quiet "$base" "$tip" -- package.json; then
               touched=true
+            fi
+            # Bare innholdet kontrolleres under, så modus og filtype må være uendret.
+            mode=$(git ls-tree "$tip" -- package.json | cut -d' ' -f1)
+            if [ -n "$mode" ] && [ "$mode" != "${base_mode:-100644}" ]; then
+              stop "package.json fra $transport har modus $mode, ikke ${base_mode:-100644}"
             fi
             git show "$tip:package.json" > "/tmp/copilot-fix-next-$transport.json" 2>/dev/null \
               || rm -f "/tmp/copilot-fix-next-$transport.json"
           done < /tmp/copilot-fix-tips
           echo "touched=$touched" >> "$GITHUB_OUTPUT"
+          echo "trees=${trees# }" >> "$GITHUB_OUTPUT"
       - name: Kontroller at velgeren er pinnet til en commit
         id: pin
         if: steps.apply.outputs.touched == 'true'
@@ -372,6 +383,14 @@ jobs:
           echo "changed=true" >> "$GITHUB_OUTPUT"
           git show "$VALIDATED_SHA:package.json" > /tmp/copilot-fix-base.json 2>/dev/null || rm -f /tmp/copilot-fix-base.json
           git show "$PUSHED_SHA:package.json" > /tmp/copilot-fix-next.json 2>/dev/null || rm -f /tmp/copilot-fix-next.json
+          # Et package.json med ny modus eller filtype telles som slettet, så
+          # kontrollen avviser det.
+          base_mode=$(git ls-tree "$VALIDATED_SHA" -- package.json | cut -d' ' -f1)
+          mode=$(git ls-tree "$PUSHED_SHA" -- package.json | cut -d' ' -f1)
+          if [ -n "$mode" ] && [ "$mode" != "${base_mode:-100644}" ]; then
+            echo "::error::package.json har modus $mode, ikke ${base_mode:-100644}."
+            rm -f /tmp/copilot-fix-next.json
+          fi
       # Uten pinnet velger blir endringen avvist og pushen tilbakestilt.
       - name: Kontroller at velgeren er pinnet til en commit
         id: pin
@@ -452,7 +471,7 @@ jobs:
   # commit, så den feiler hvis branchen har flyttet seg, også bakover. Jobben
   # kjører ingen kode fra PR-en.
   lockfile_push:
-    needs: [pre_activation, activation, safe_outputs, lockfile]
+    needs: [pre_activation, activation, package_guard, safe_outputs, lockfile]
     if: ${{ !cancelled() && (needs.lockfile.outputs.status == 'lockfile' || needs.lockfile.outputs.status == 'rejected') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -482,6 +501,7 @@ jobs:
           REPO: ${{ github.repository }}
           STATUS: ${{ needs.lockfile.outputs.status }}
           LOCKFILE: ${{ needs.lockfile.outputs.lockfile }}
+          TREES: ${{ needs.package_guard.outputs.trees }}
           HEAD_REF: ${{ needs.pre_activation.outputs.head_ref }}
           VALIDATED_SHA: ${{ needs.pre_activation.outputs.head_sha }}
           PUSHED_SHA: ${{ needs.safe_outputs.outputs.push_commit_sha }}
@@ -490,18 +510,17 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Den pushede commiten skal ha nøyaktig innholdet package_guard
+          # kontrollerte: den validerte commiten med agentens endringer. Da
+          # fjerner tilbakestillingen bare agentens endringer.
+          tree=$(git rev-parse "$PUSHED_SHA^{tree}")
+          case " $TREES " in
+            *" $tree "*) ;;
+            *) echo "::error::$PUSHED_SHA har ikke innholdet som ble kontrollert før pushen."; exit 1 ;;
+          esac
+          git merge-base --is-ancestor "$VALIDATED_SHA" "$PUSHED_SHA" \
+            || { echo "::error::$VALIDATED_SHA er ikke en forelder til $PUSHED_SHA."; exit 1; }
           if [ "$STATUS" = rejected ]; then
-            # Tilbakestillingen tar innholdet fra den validerte commiten. Det
-            # er bare riktig når alt mellom den og agentens push er agentens
-            # egne commits, uten merger.
-            git merge-base --is-ancestor "$VALIDATED_SHA" "$PUSHED_SHA" \
-              || { echo "::error::$VALIDATED_SHA er ikke en forelder til $PUSHED_SHA."; exit 1; }
-            others=$(git log --format='%an' --no-merges "$VALIDATED_SHA..$PUSHED_SHA" | grep -vx 'github-actions\[bot\]' || true)
-            merges=$(git rev-list --merges "$VALIDATED_SHA..$PUSHED_SHA")
-            if [ -n "$others" ] || [ -n "$merges" ]; then
-              echo "::error::Commitene mellom $VALIDATED_SHA og $PUSHED_SHA er ikke bare agentens."
-              exit 1
-            fi
             commit=$(git commit-tree "$VALIDATED_SHA^{tree}" -p "$PUSHED_SHA" \
               -m "Tilbakestill Copilots endringer" \
               -m "package.json i $PUSHED_SHA har endringer som ikke er tillatt.")
@@ -660,8 +679,11 @@ jobs:
     # reservekommentar og etikett.
     if: ${{ !cancelled() && needs.agent.result != 'skipped' }}
     runs-on: ubuntu-latest
+    # contents: read trengs for å lese commiten etter agentens push i et
+    # privat repo.
     permissions:
       actions: write
+      contents: read
       issues: write
       pull-requests: write
     steps:
