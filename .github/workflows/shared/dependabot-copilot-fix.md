@@ -95,7 +95,7 @@ pre-agent-steps:
         git -c "http.https://github.com/.extraheader=Authorization: Basic $header" fetch --quiet --no-tags \
           --no-recurse-submodules --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$base" || skip "Kunne ikke hente felles stamfar."
       fi
-      git checkout --quiet --detach "$base"
+      git checkout --quiet --detach "$base" || skip "Kunne ikke bruke felles stamfar som arbeidskatalog."
       if [ -f pnpm-lock.yaml ]; then tool=pnpm; lock=pnpm-lock.yaml; else tool=npm; lock=package-lock.json; fi
       for path in package.json "$lock"; do
         mode=$(git ls-tree HEAD -- "$path" | cut -d' ' -f1)
@@ -114,8 +114,9 @@ pre-agent-steps:
           -o "$tmp/$file" || skip "Kunne ikke hente pinnet installasjonskontroll."
       done
       git cat-file blob "$HEAD_SHA:package.json" > "$tmp/manifest"
-      GITHUB_OUTPUT=/dev/null node "$tmp/package-json.js" package.json "$tmp/manifest" . \
+      GITHUB_OUTPUT="$tmp/selection" node "$tmp/package-json.js" package.json "$tmp/manifest" . \
         || skip "Manifestendringen støttes ikke."
+      grep -Fqx "lockfile=$lock" "$tmp/selection" || skip "Repoet må ha én støttet lockfil."
       # Gjenopprett de to versjonerte filene også ved registerfeil. Hold en
       # ufullstendig installasjon borte fra agentens arbeidskatalog.
       complete=false
