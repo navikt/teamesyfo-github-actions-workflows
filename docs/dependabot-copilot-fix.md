@@ -100,7 +100,8 @@ if: github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && nee
 
 concurrency:
   # Én kjøring om gangen per repo. queue: max holder alle ventende kjøringer i
-  # kø i stedet for å erstatte dem, så en /copilot-fix-instruks aldri går tapt.
+  # kø i stedet for å erstatte dem, opptil 100. En /copilot-fix-instruks går
+  # da ikke tapt så lenge køen ikke er full.
   # En kommentar starter bare velgeren og har egen gruppe, så den ikke venter
   # bak en agentkjøring.
   group: dependabot-copilot-fix${{ github.event_name == 'issue_comment' && format('-kommentar-{0}', github.event.comment.id) || '' }}

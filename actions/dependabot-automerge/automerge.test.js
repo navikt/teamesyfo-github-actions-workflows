@@ -1021,6 +1021,18 @@ describe('selectCopilotFixCandidate', () => {
       '',
     ],
     ['an analysed PR whose analysed commit no longer exists', analysed(OLDER), humanTrigger, ''],
+    [
+      'an analysed PR where a newer bot comment quotes the head marker after text on the last line',
+      analysed(OLDER, {
+        pastCommits: [earlierCommit('1.0.0')],
+        issueComments: [
+          { user: { login: ACTIONS }, body: `### Analyse\n\n<!-- copilot-fix-head ${OLDER} -->` },
+          { user: { login: ACTIONS }, body: `Sitat: <!-- copilot-fix-head ${HEAD} -->` },
+        ],
+      }),
+      humanTrigger,
+      '',
+    ],
   ]
   for (const [name, pull, trigger, reviewId] of qualifying) {
     it(`selects ${name}`, async () => {

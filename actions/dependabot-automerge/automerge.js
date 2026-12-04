@@ -735,15 +735,19 @@ async function assessCopilotFixCandidate({ api, pull, defaultBranch }) {
 
 // finalize marks the analysis comment with the head it analysed. A PR with the
 // label is analysed again only when Dependabot has changed the update since.
-// Only the marker on the last line counts. The agent writes the text above,
-// so a marker earlier in the comment is not trusted.
-const ANALYSED_HEAD = /<!-- copilot-fix-head ([0-9a-f]{40}) -->\s*$/
+// Only a marker that is the whole last non-blank line counts, the same rule as
+// in finalize. The agent writes the text above it, so other markers are not trusted.
+const ANALYSED_HEAD = /^<!-- copilot-fix-head ([0-9a-f]{40}) -->$/
+function lastNonBlankLine(text) {
+  return (text ?? '').split('\n').map((line) => line.trim()).filter(Boolean).at(-1)
+}
+
 async function reasonToSkipAnalysedPullRequest({ api, head }) {
   const { github, owner, repo, pull_number } = api
   const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pull_number, per_page: 100 })
   const analysed = comments
     .filter((comment) => comment.user?.login === 'github-actions[bot]')
-    .map((comment) => comment.body?.match(ANALYSED_HEAD)?.[1])
+    .map((comment) => lastNonBlankLine(comment.body)?.match(ANALYSED_HEAD)?.[1])
     .filter(Boolean)
     .at(-1)
   if (!analysed || analysed === head.sha) return 'har allerede etiketten copilot-fix'
