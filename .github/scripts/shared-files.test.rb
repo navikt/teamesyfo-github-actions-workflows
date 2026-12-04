@@ -41,7 +41,12 @@ class FakeGitHub
   def get(path)
     created = path[%r{/compare/[^.]+\.\.\.(new\d+)\z}, 1]
     generated = created && { "ahead_by" => 1, "files" => @changed[created].map { |file| { "filename" => file } } }
-    response = @responses.fetch(path) { generated }
+    branch = path[%r{/git/ref/heads/(.+)\z}, 1]
+    response = if branch && @refs.key?(branch)
+                 @refs[branch] && { "object" => { "sha" => @refs[branch] } }
+               else
+                 @responses.fetch(path) { generated }
+               end
     @after_get&.call(path)
     response.is_a?(Array) ? response.map { |item| with_current_head(item) } : response
   end
@@ -394,9 +399,14 @@ class SharedFilesRolloutTest < Minitest::Test
     refute_includes calls(github).map(&:first), "PATCH"
   end
 
+  # Pushes right after the last check before the pull request is opened.
+  def push_before_opening(github)
+    github.after_get { |path| github.refs[BRANCH] = "intruder" if path == PULLS && github.refs[BRANCH].to_s.start_with?("new") }
+  end
+
   def test_a_push_before_the_pull_request_is_opened_closes_it
     github = repository("# Old\n")
-    github.after_write { |method, path| github.refs[BRANCH] = "intruder" if method == "POST" && path.end_with?("/git/refs") }
+    push_before_opening(github)
     error = assert_raises(SharedFiles::Error) { rollout(github) }
     assert_match(/PR-en er lukket/, error.message)
     assert_equal ["PATCH", "#{REPO}/pulls/9", { "state" => "closed" }], github.writes.last
@@ -404,7 +414,7 @@ class SharedFilesRolloutTest < Minitest::Test
 
   def test_a_pull_request_that_cannot_be_closed_is_reported
     github = repository("# Old\n")
-    github.after_write { |method, path| github.refs[BRANCH] = "intruder" if method == "POST" && path.end_with?("/git/refs") }
+    push_before_opening(github)
     github.fail_write { |method, path| method == "PATCH" && path.include?("/pulls/") }
     error = assert_raises(SharedFiles::Error) { rollout(github) }
     assert_match(/kunne ikke lukkes/, error.message)
@@ -494,6 +504,29 @@ class SharedFilesRolloutTest < Minitest::Test
     github.after_write { |_method, path| github.refs[BRANCH] = "intruder" if path.end_with?("/pulls") }
     error = assert_raises(SharedFiles::Error) { rollout(github) }
     assert_match(/Sjekk branchen og PR-ene manuelt/, error.message)
+  end
+
+  def test_changes_after_the_branch_is_written_stop_the_new_pull_request
+    cases = {
+      "reopened pull request" => ->(github) { github.responses[PULLS] = [pull(user: "someone", base: "other")] },
+      "push" => ->(github) { github.refs[BRANCH] = "intruder" },
+    }
+    cases.each do |name, change|
+      github = repository("# Old\n")
+      github.after_write { |_method, path| change.call(github) if path.end_with?("/git/refs") }
+      error = assert_raises(SharedFiles::Error, name) { rollout(github) }
+      assert_match(/ingen PR er åpnet/, error.message, name)
+      refute_includes calls(github), %w[POST /pulls], name
+    end
+  end
+
+  def test_a_switch_of_the_default_branch_stops_the_rollout
+    [repository("# Old\n"), repository("# Old\n", pull: pull, pull_content: "# Older\n")].each do |github|
+      github.after_write { |_method, path| github.responses[REPO]["default_branch"] = "trunk" if path.end_with?("/git/commits") }
+      error = assert_raises(SharedFiles::Error) { rollout(github) }
+      assert_match(/default-branchen ble byttet/, error.message)
+      assert_equal [%w[POST /git/trees], %w[POST /git/commits]], calls(github)
+    end
   end
 
   def test_a_branch_shared_by_several_pull_requests_is_never_changed

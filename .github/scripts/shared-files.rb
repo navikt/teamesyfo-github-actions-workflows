@@ -350,11 +350,17 @@ module SharedFiles
         raise Error, "den nye commiten endrer mer enn #{TARGET}, så branchen er ikke endret"
       end
       raise Error, "en PR fra #{ROLLOUT_BRANCH} ble åpnet, så branchen er ikke endret. Rydd opp manuelt." if open_pulls(repo).any?
+      require_default_branch(repo, snapshot.branch)
       if existing
         move_branch(repo, commit)
       else
         @github.write("POST", "#{repo}/git/refs", "ref" => "refs/heads/#{ROLLOUT_BRANCH}", "sha" => commit)
       end
+      tip = SharedFiles.hash_dig(@github.get("#{repo}/git/ref/heads/#{ROLLOUT_BRANCH}"), "object", "sha")
+      if tip != commit || open_pulls(repo).any?
+        raise Error, "branchen #{ROLLOUT_BRANCH} eller PR-ene fra den endret seg etter at branchen ble skrevet, så ingen PR er åpnet. Sjekk branchen manuelt."
+      end
+      require_default_branch(repo, snapshot.branch)
       created = @github.write("POST", "#{repo}/pulls",
                               "title" => title, "head" => ROLLOUT_BRANCH, "base" => snapshot.branch, "body" => body)
       # GitHub opens the pull request from the branch, not from a commit. If
@@ -401,6 +407,7 @@ module SharedFiles
       # The pull requests can change while the commit is made. GitHub cannot
       # tie the ref update to them, so they are checked right before it, and
       # again after it, when a change can only be reported.
+      require_default_branch(repo, base)
       unless sole_owned_pull?(repo, name, pull["number"], base, head)
         raise Error, "PR-ene fra #{ROLLOUT_BRANCH} endret seg, så branchen er ikke endret. Rydd opp manuelt."
       end
@@ -409,6 +416,13 @@ module SharedFiles
         raise Error, "PR-ene fra #{ROLLOUT_BRANCH} endret seg mens branchen ble oppdatert. Sjekk branchen og PR-ene manuelt."
       end
       "oppdaterte PR-en"
+    end
+
+    # The checks compare against the default branch that the run started
+    # with, so a switch of the default branch during the run stops it.
+    def require_default_branch(repo, branch)
+      current = SharedFiles.hash_dig(@github.get(repo), "default_branch")
+      raise Error, "default-branchen ble byttet under kjøringen. Sjekk repoet og kjør på nytt." unless current == branch
     end
 
     def open_pulls(repo)
@@ -426,7 +440,8 @@ module SharedFiles
     def sole_owned_pull?(repo, name, number, base, head)
       pulls = open_pulls(repo)
       pulls.length == 1 && pulls.first["number"] == number && owned_pull?(pulls.first, name, base) &&
-        SharedFiles.hash_dig(pulls.first, "head", "sha") == head
+        SharedFiles.hash_dig(pulls.first, "head", "sha") == head &&
+        SharedFiles.hash_dig(@github.get(repo), "default_branch") == base
     end
 
     # GitHub lists at most 300 files in a comparison, so a longer list is
