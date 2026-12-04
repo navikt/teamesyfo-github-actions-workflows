@@ -50,7 +50,9 @@ The same rule decides which updates the `automerge` job merges and which updates
 
 The update types come from the metadata block that Dependabot adds to its commit message. Every entry in the block must have a name and a version that are not empty or `null`, and no field may occur twice in an entry. Otherwise the update is left for a human. A major update of a GitHub action can change its inputs, outputs or permissions, so the policy treats it as any other major update.
 
-When a workflow pins an action to a commit without a version comment, Dependabot moves the pin to a newer commit and gives no update type. The policy automerges such an update only in the `github_actions` ecosystem and only when the new version is a full commit SHA. The workflow reads the ecosystem from the branch name `dependabot/<ecosystem>/...`. A repository can change the branch name in `dependabot.yml`, so the workflow accepts `github_actions` only when every file that the pull request changes is a workflow in `.github/workflows/` or a file named `action.yml` or `action.yaml`. Otherwise the update is left for a human. [Dependabot branch names](https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference#pull-request-branch-name) The change between the two commits can be of any size. Dependabot delays version updates by 3 days by default, so do not set a shorter [cooldown](https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference#cooldown-) in `dependabot.yml`. A missing update type in any other ecosystem leaves the update for a human.
+When a workflow pins an action to a commit, Dependabot can move the pin to a newer commit and gives no update type. Dependabot moves a commit pin only when the repository of the action has semver tags. If the pinned commit has a version tag, as with `@<full sha> # vX.Y.Z`, Dependabot moves the pin to the commit of the newest tag and updates the comment. If the pinned commit has no tag, as with `# main`, Dependabot moves the pin to the head of the branch that contains the commit. Without semver tags, Dependabot leaves the pin alone. The policy automerges such an update only in the `github_actions` ecosystem and only when the new version is a full commit SHA. The workflow reads the ecosystem from the branch name `dependabot/<ecosystem>/...`. A repository can change the branch name in `dependabot.yml`, so the workflow accepts `github_actions` only when every file that the pull request changes is a workflow in `.github/workflows/` or a file named `action.yml` or `action.yaml`. Otherwise the update is left for a human. [Dependabot branch names](https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference#pull-request-branch-name) The change between the two commits can be of any size. Dependabot delays version updates by 3 days by default, so do not set a shorter [cooldown](https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference#cooldown-) in `dependabot.yml`. A missing update type in any other ecosystem leaves the update for a human.
+
+This repository has semver tags from `v1.0.0`, so pin it as `@<full sha> # vX.Y.Z`. See [Releases](#releases).
 
 ## When the workflow approves and merges
 
@@ -82,6 +84,14 @@ If the workflow cannot add the pull request to the queue after approval, it trie
 ## Copilot review
 
 The `review` job runs on the same triggers as the `automerge` job. It uses only `GITHUB_TOKEN` with `contents: read` and `pull-requests: write`. It needs neither the environment nor the App key, and it never approves.
+
+Set the input `copilot-review: false` to turn the job off. A review that `github-actions[bot]` requests gets no GitHub MCP tools and no web search, so it cannot read the upstream release notes. A repository that runs [dependabot-copilot-fix](dependabot-copilot-fix.md) gets a better analysis from that workflow, and should turn the review off:
+
+```yaml
+    uses: navikt/teamesyfo-github-actions-workflows/.github/workflows/dependabot-automerge-v2.yaml@<full commit SHA> # vX.Y.Z
+    with:
+      copilot-review: false
+```
 
 The job checks every open Dependabot pull request that targets the default branch and is not a draft. It reads the update types from the latest commit by Dependabot in the pull request, and applies the [policy](#policy). A commit that a person pushes on top therefore does not change the result, with one exception: the files of the whole pull request confirm a GitHub Actions update, so a commit on top that changes other files sends a GitHub Actions commit update to review. When the policy does not allow automerge, the job requests a review from Copilot of the head commit. It does not request a review when:
 
@@ -125,12 +135,12 @@ jobs:
       contents: read
       pull-requests: write
       statuses: read
-    uses: navikt/teamesyfo-github-actions-workflows/.github/workflows/dependabot-automerge-v2.yaml@<full commit SHA> # main
+    uses: navikt/teamesyfo-github-actions-workflows/.github/workflows/dependabot-automerge-v2.yaml@<full commit SHA> # vX.Y.Z
     secrets:
       AUTOMERGE_APP_PRIVATE_KEY: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
 ```
 
-- Pin the workflow to a full commit SHA. The workflow uses the App key, so a change on `main` in this repository should not reach your repository before you update the pin. Dependabot can propose a new pin, but v2 never automerges it.
+- Pin the workflow to the full commit SHA of a [release](#releases), with the version as a comment. The workflow uses the App key, so a change on `main` in this repository should not reach your repository before you update the pin. Dependabot proposes the next release as a new pin, but v2 never automerges it.
 - If `dependabot.yml` groups GitHub Actions updates, exclude this repository from the group. Otherwise the new pin lands in the same pull request as other action updates, and v2 automerges none of them:
 
   ```yaml
@@ -142,10 +152,28 @@ jobs:
         - "navikt/teamesyfo-github-actions-workflows*"
   ```
 - Set `time: "06:00"` and `timezone: Europe/Oslo` in the schedule of every `updates` entry in `dependabot.yml`. CI then finishes before the first run at 07:00, so merges and deploys happen early in the morning and do not compete with your own pull requests in the merge queue. Without `timezone`, Dependabot reads `time` as UTC. Without `time`, it picks a random time.
+- Add `exclude-paths` to the `github-actions` entry in `dependabot.yml`, so Dependabot does not change the compiled [gh-aw](dependabot-copilot-fix.md) lock files:
+
+  ```yaml
+  - package-ecosystem: github-actions
+    directory: "/"
+    exclude-paths:
+      - ".github/workflows/*.lock.yml"
+  ```
+
+  A lock file such as `dependabot-copilot-fix.lock.yml` pins the selector and the imported `shared/dependabot-copilot-fix.md@<sha>` to the same SHA. Only `gh aw compile` may move them. If Dependabot moves the selector, the two pins point to different commits. This setting has not been tested in a live repository yet.
 - The caller runs both jobs. The permissions above cover both.
 - Add the caller only after you have created and tested the environment (steps 2–3 in the [quick start](#quick-start)). If the environment does not exist when the workflow runs, GitHub creates it without protection rules.
 - The caller must pass the secret by name. Until the [key rotation](#migrate-from-v1), the workflow gets the existing key from the repository secret. After the rotation, the secret exists only in the environment, and the environment secret takes precedence over the secret that the caller passes.
 - Scheduled workflows run only on the default branch. In a public repository, GitHub disables scheduled workflows after 60 days without activity. Enable the workflow again in the Actions tab if that happens.
+
+## Releases
+
+This repository has semver tags from `v1.0.0`. Callers pin `@<full commit SHA> # vX.Y.Z`, and Dependabot proposes the next release.
+
+To make a new release, run the workflow [Release](../.github/workflows/release.yaml) on `main` with the version, for example `v1.1.0`. The workflow accepts only `vX.Y.Z` without leading zeros or suffix, refuses a tag that already exists, and creates the tag and a GitHub release on the current commit on `main`.
+
+Each consumer then gets one Dependabot pull request that moves the pin. v2 never automerges an update of this repository, so the job requests a review from Copilot, and a human decides. See [Policy](#policy).
 
 ## Merge queue
 

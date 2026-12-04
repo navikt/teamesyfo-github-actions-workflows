@@ -43,6 +43,8 @@ flowchart TD
     C --> F
 ```
 
+På `main` sender `build` avhengighetsgrafen for `runtimeClasspath` til GitHub. Gradle-plugins og testavhengigheter gir ikke Dependabot-varsler, men får fortsatt PR-er.
+
 `merge-gate` samler status fra `analyze`, `test` og `build` for branch protection. `deploy-dev` kjører for pull requests som ikke er draft og ikke kommer fra Dependabot, mens `deploy-prod` kjører på `main`.
 
 ## Eksempel
@@ -58,7 +60,7 @@ on:
 
 jobs:
   jar-app:
-    uses: navikt/teamesyfo-github-actions-workflows/.github/workflows/jar-app.yaml@main
+    uses: navikt/teamesyfo-github-actions-workflows/.github/workflows/jar-app.yaml@<full commit SHA> # vX.Y.Z
     secrets: inherit
     with:
       app: my-jar-app

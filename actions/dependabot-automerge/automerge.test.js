@@ -396,7 +396,13 @@ function fakeGitHub({
       }
     },
     rest: {
+      issues: {
+        listComments: async ({ issue_number }) => ({ data: pr(issue_number).issueComments ?? [] }),
+      },
       repos: {
+        getCollaboratorPermissionLevel: async ({ username }) => ({
+          data: { permission: { maintainer: 'write', reader: 'read', admin: 'admin' }[username] ?? 'none' },
+        }),
         listActivities: async (params) => {
           activityReads.push({ by: login, ...params })
           const pull = pulls.find((item) => params.ref === `refs/heads/${item.head.ref}`)
@@ -933,48 +939,28 @@ describe('requestCopilotReviews', () => {
   })
 })
 
-describe('readCopilotFixVerdict', () => {
-  const { readCopilotFixVerdict } = require('./automerge')
-  const fence = '```'
-  const cases = [
-    ['the last line of an inline comment', '', ['**A**\n**Copilot-fix:** needed\n'], 'needed'],
-    ['a value in backticks with CRLF and blank lines', '', ['**Copilot-fix:** `none`\r\n\r\n'], 'none'],
-    ['a conclusion followed by more text', '', ['**Copilot-fix:** needed\nMore'], ''],
-    ['a conclusion only inside a code block', '', [`${fence}markdown\n**Copilot-fix:** needed\n${fence}`], ''],
-    ['a conclusion after a closed code block', '', [`${fence}\n**Copilot-fix:** needed\n${fence}\n**Copilot-fix:** none`], 'none'],
-    ['a block that a tilde fence does not close', '', [`${fence}\n~~~\n**Copilot-fix:** needed`], ''],
-    ['a block that a shorter fence does not close', '', [`${fence}\`\n${fence}\n**Copilot-fix:** needed`], ''],
-    ['a block that a fence with an info string does not close', '', [`${fence}\n${fence}md\n**Copilot-fix:** needed`], ''],
-    ['a block that a longer fence closes', '', [`${fence}\nx\n${fence}\`\`\n**Copilot-fix:** needed`], 'needed'],
-    ['a block that a tilde fence closes', '', ['~~~\nx\n~~~\n**Copilot-fix:** none'], 'none'],
-    ['an unclosed code block', '', [`${fence}\n**Copilot-fix:** needed`], ''],
-    ['a review body that ends with the review effort', '<!-- ccr -->\n**Copilot-fix:** needed\n\n<sub>Review effort: Balanced</sub>\n', [], 'needed'],
-    ['a review body without a conclusion', '<!-- ccr -->\n</details>\n\n<sub>Review effort: Balanced</sub>', [], ''],
-    ['different values in the body and a comment', '**Copilot-fix:** none\n<sub>Review effort: High</sub>', ['**Copilot-fix:** needed'], 'conflicting'],
-    ['a conclusion inside a sentence', '', ['See **Copilot-fix:** needed'], ''],
-    ['no text', '', [], ''],
-  ]
-  for (const [name, body, comments, expected] of cases) {
-    it(`reads ${JSON.stringify(expected)} from ${name}`, () => {
-      assert.equal(readCopilotFixVerdict({ body, comments }), expected)
-    })
-  }
-})
-
 describe('selectCopilotFixCandidate', () => {
   const { selectCopilotFixCandidate } = require('./automerge')
   const COPILOT = 'copilot-pull-request-reviewer[bot]'
   const OLDER = 'e'.repeat(40)
-  const needed = '**Summary**\n**Copilot-fix:** needed'
-  const review = ({ id = 7, commitId = HEAD, body = '', comments = [], state = 'COMMENTED' } = {}) => ({
+  const review = ({ id = 7, commitId = HEAD, state = 'COMMENTED' } = {}) => ({
     id,
     user: { login: COPILOT },
     state,
     commit_id: commitId,
-    body,
-    comments: comments.map((text) => ({ user: { login: 'Copilot' }, body: text })),
   })
   const major = (overrides) => dependabotPr({ updateType: MAJOR, ...overrides })
+  // A PR that copilot-fix has labelled, with the marker that finalize adds to
+  // the analysis comment. Comments by others with the marker do not count.
+  const analysed = (sha, overrides = {}) =>
+    major({
+      labels: [{ name: 'copilot-fix' }],
+      issueComments: [
+        { user: { login: ACTIONS }, body: `### Analyse\n<!-- copilot-fix-head ${sha} -->` },
+        { user: { login: 'someone' }, body: `<!-- copilot-fix-head ${'f'.repeat(40)} -->` },
+      ],
+      ...overrides,
+    })
   const red = { checkRuns: [{ name: 'build', status: 'completed', conclusion: 'failure' }] }
   const earlierCommit = (version, extra = {}) => ({
     sha: OLDER,
@@ -983,40 +969,69 @@ describe('selectCopilotFixCandidate', () => {
     ...extra,
   })
 
-  async function select(pulls, { requested = '1', ...options } = {}) {
+  async function select(pulls, { requested = '1', instruction = '', context = scheduled, ...options } = {}) {
     const fake = fakeGitHub({ pulls, ...options })
     const core = fakeCore()
     await selectCopilotFixCandidate({
       github: fake.actions,
-      context: scheduled,
+      context,
       core,
       requested,
+      instruction,
       defaultBranch: 'main',
       workflowFile: 'dependabot-copilot-fix.lock.yml',
     })
     return { writes: fake.writes, core }
   }
 
+  // Fixed texts: the trigger goes into the agent's prompt.
+  const humanTrigger = 'automerge v2 overlater oppdateringen til et menneske'
+  const redTrigger = 'CI feilet på head-commiten'
   const qualifying = [
-    ['a review that concludes needed', major({ reviews: [review({ comments: [needed] })] }), 'Copilot-reviewen sier at noe bør rettes', '7'],
+    ['a major update without a review', major(), humanTrigger, ''],
+    ['a major update with a Copilot review', major({ reviews: [review()] }), humanTrigger, '7'],
     [
-      'a review body that concludes needed',
-      major({ reviews: [review({ body: `${needed}\n\n<sub>Review effort: Balanced</sub>` })] }),
-      'Copilot-reviewen sier at noe bør rettes',
+      'a major update that Copilot reviewed before a rebase',
+      major({ reviews: [review({ commitId: OLDER })], pastCommits: [earlierCommit('1.0.1')] }),
+      humanTrigger,
       '7',
     ],
-    ['red CI without a review', major(red), 'CI feilet på head-commiten', ''],
+    ['the newest of several reviews', major({ reviews: [review(), review({ id: 8 })] }), humanTrigger, '8'],
     [
-      'the same update that Copilot reviewed before a rebase',
-      major({ reviews: [review({ commitId: OLDER, comments: [needed] })], pastCommits: [earlierCommit('1.0.1')] }),
-      'Copilot-reviewen sier at noe bør rettes',
-      '7',
+      'a major update with a review of an earlier version',
+      major({ reviews: [review({ commitId: OLDER })], pastCommits: [earlierCommit('1.0.0')] }),
+      humanTrigger,
+      '',
     ],
+    ['a major update with only a pending review', major({ reviews: [review({ state: 'PENDING' })] }), humanTrigger, ''],
+    ['an update without Dependabot metadata', dependabotPr({ message: 'Bump left-pad from 1.0.0 to 2.0.0' }), humanTrigger, ''],
     [
-      'the newest of several reviews',
-      major({ reviews: [review({ comments: ['**Copilot-fix:** none'] }), review({ id: 8, comments: [needed] })] }),
-      'Copilot-reviewen sier at noe bør rettes',
-      '8',
+      'a major update with a review of a commit that no longer exists',
+      major({ reviews: [review({ commitId: OLDER })] }),
+      humanTrigger,
+      '',
+    ],
+    ['a patch update with red CI', dependabotPr(red), redTrigger, ''],
+    ['a major update with red CI', major(red), redTrigger, ''],
+    ['a major update with red CI and a Copilot review', major({ ...red, reviews: [review()] }), redTrigger, '7'],
+    [
+      'an analysed PR that Dependabot moved to another version',
+      analysed(OLDER, { pastCommits: [earlierCommit('1.0.0')] }),
+      humanTrigger,
+      '',
+    ],
+    ['an analysed PR whose analysed commit no longer exists', analysed(OLDER), humanTrigger, ''],
+    [
+      'an analysed PR where a newer bot comment quotes the head marker after text on the last line',
+      analysed(OLDER, {
+        pastCommits: [earlierCommit('1.0.0')],
+        issueComments: [
+          { user: { login: ACTIONS }, body: `### Analyse\n\n<!-- copilot-fix-head ${OLDER} -->` },
+          { user: { login: ACTIONS }, body: `Sitat: <!-- copilot-fix-head ${HEAD} -->` },
+        ],
+      }),
+      humanTrigger,
+      '',
     ],
   ]
   for (const [name, pull, trigger, reviewId] of qualifying) {
@@ -1034,16 +1049,9 @@ describe('selectCopilotFixCandidate', () => {
   }
 
   const skipped = [
-    ['a review that concludes none', major({ reviews: [review({ comments: ['**Copilot-fix:** none'] })] })],
-    ['a review without a conclusion', major({ reviews: [review({ comments: ['Looks fine'] })] })],
-    ['a review with a conclusion only in a code block', major({ reviews: [review({ comments: ['```\n**Copilot-fix:** needed\n```'] })] })],
-    ['a pending review', major({ reviews: [review({ comments: [needed], state: 'PENDING' })] })],
-    ['a review by someone else', major({ reviews: [{ ...review({ comments: [needed] }), user: { login: 'someone' } }] })],
-    [
-      'a review of an earlier version',
-      major({ reviews: [review({ commitId: OLDER, comments: [needed] })], pastCommits: [earlierCommit('1.0.0')] }),
-    ],
-    ['a review of a commit that no longer exists', major({ reviews: [review({ commitId: OLDER, comments: [needed] })] })],
+    ['a patch update that v2 merges', dependabotPr()],
+    ['a minor update that v2 merges', dependabotPr({ updateType: MINOR })],
+    ['a GitHub Actions update to a new commit', dependabotPr(actionCommitUpdate(ACTION_MANIFESTS))],
     [
       'a maintainer commit on top',
       major({
@@ -1052,11 +1060,25 @@ describe('selectCopilotFixCandidate', () => {
       }),
     ],
     ['a PR with the label copilot-fix', major({ ...red, labels: [{ name: 'copilot-fix' }] })],
+    ['an analysed PR whose head is unchanged', analysed(HEAD)],
+    ['an analysed PR that Dependabot rebased with the same update', analysed(OLDER, { pastCommits: [earlierCommit('1.0.1')] })],
+    [
+      'an analysed PR whose only marker is not on the last line',
+      analysed(HEAD, {
+        issueComments: [{ user: { login: ACTIONS }, body: `<!-- copilot-fix-head ${OLDER} -->\nTekst etter` }],
+        pastCommits: [earlierCommit('1.0.0')],
+      }),
+    ],
+    [
+      'an analysed PR whose comment also quotes a marker for another commit',
+      analysed(HEAD, { issueComments: [{ user: { login: ACTIONS }, body: `Se <!-- copilot-fix-head ${OLDER} --> her\n\n<!-- copilot-fix-head ${HEAD} -->` }] }),
+    ],
     ['a draft', major({ ...red, draft: true })],
     ['a PR opened by someone else', major({ ...red, user: { login: 'someone' } })],
     ['a PR from a fork', major({ ...red, head: { ...major().head, repo: { full_name: 'someone/app' } } })],
     ['a PR on another base', major({ ...red, base: { ...major().base, ref: 'release' } })],
     ['a closed PR', major({ ...red, state: 'closed' })],
+    ['a PR with an unexpected branch name', major({ ...red, head: { ...major().head, ref: 'dependabot/npm/$(id)' } })],
   ]
   for (const [name, pull] of skipped) {
     it(`skips ${name}`, async () => {
@@ -1066,12 +1088,11 @@ describe('selectCopilotFixCandidate', () => {
       assert.deepEqual(core.failures, [])
     })
   }
-
   // Dependabot rebases between the two reads: the PR shows a new head, and the
   // commit list still shows the old commit.
   it('skips a PR whose head is not in the commit list', async () => {
     const moved = 'd'.repeat(40)
-    const pull = major({ ...red, reviews: [review({ commitId: moved, comments: [needed] })] })
+    const pull = major({ ...red, reviews: [review({ commitId: moved })] })
     const { core, writes } = await select([{ ...pull, head: { ...pull.head, sha: moved } }])
     assert.deepEqual(core.outputs, {})
     assert.deepEqual(writes.dispatches, [])
@@ -1080,14 +1101,14 @@ describe('selectCopilotFixCandidate', () => {
 
   it('stops when GitHub fails to return an earlier commit', async () => {
     const outage = Object.assign(new Error('Server Error'), { status: 500, sha: OLDER })
-    const pull = major({ reviews: [review({ commitId: OLDER, comments: [needed] })], pastCommits: [outage] })
+    const pull = major({ reviews: [review({ commitId: OLDER })], pastCommits: [outage] })
     await assert.rejects(select([pull]), /Server Error/)
   })
 
   it('starts the workflow for the oldest qualifying PR when no PR is given', async () => {
-    const skippedPull = major()
-    const first = { ...major({ ...red, sha: 'b'.repeat(40) }), number: 2 }
-    const second = { ...major({ ...red, sha: 'c'.repeat(40) }), number: 3 }
+    const skippedPull = dependabotPr()
+    const first = { ...major({ sha: 'b'.repeat(40) }), number: 2 }
+    const second = { ...major({ sha: 'c'.repeat(40) }), number: 3 }
     const { core, writes } = await select([skippedPull, first, second], { requested: '' })
     assert.deepEqual(writes.dispatches, [
       {
@@ -1100,6 +1121,102 @@ describe('selectCopilotFixCandidate', () => {
       },
     ])
     assert.deepEqual(core.outputs, {})
+  })
+
+  describe('with an instruction from /copilot-fix', () => {
+    const instructionTrigger = 'et teammedlem ba om det med /copilot-fix'
+    const handled = () =>
+      major({
+        draft: true,
+        labels: [{ name: 'copilot-fix' }],
+        commits: [...major().commits, { sha: HEAD, author: { login: 'github-actions[bot]' }, commit: { message: 'Fix' } }],
+      })
+    const comment = (body, login = 'maintainer', number = 1, isPullRequest = true, action = 'created') => ({
+      repo: { owner: 'navikt', repo: 'app' },
+      eventName: 'issue_comment',
+      payload: {
+        action,
+        issue: { number, ...(isPullRequest ? { pull_request: {} } : {}) },
+        comment: { id: 99, body, user: { login } },
+      },
+    })
+
+    it('selects a PR that the agent has already handled', async () => {
+      const pull = handled()
+      const { core } = await select([pull], { instruction: 'Fjern ubrukt import' })
+      assert.deepEqual(core.outputs, {
+        pr_number: '1',
+        head_ref: pull.head.ref,
+        head_sha: HEAD,
+        trigger: instructionTrigger,
+        review_id: '',
+      })
+    })
+
+    it('still skips a PR that is not from Dependabot', async () => {
+      const { core } = await select([major({ user: { login: 'someone' } })], { instruction: 'Gjør noe' })
+      assert.deepEqual(core.outputs, {})
+    })
+
+    const commentCases = [
+      ['a command from someone with write access', '/copilot-fix Fjern ubrukt import', 'maintainer', 'Fra @maintainer: Fjern ubrukt import'],
+      ['a command from an admin', '/copilot-fix', 'admin', 'Fra @admin: Analyser PR-en på nytt.'],
+      ['a command from someone without write access', '/copilot-fix Gjør noe', 'reader', null],
+      ['a comment without the command', 'Bra jobba /copilot-fix', 'maintainer', null],
+      ['a command for another bot', '/copilot-fixer Gjør noe', 'maintainer', null],
+    ]
+    for (const [name, body, login, instruction] of commentCases) {
+      it(`${instruction ? 'starts the workflow for' : 'ignores'} ${name}`, async () => {
+        const { writes, core } = await select([handled()], { requested: '', context: comment(body, login) })
+        const expected = instruction
+          ? [
+              {
+                by: ACTIONS,
+                owner: 'navikt',
+                repo: 'app',
+                workflow_id: 'dependabot-copilot-fix.lock.yml',
+                ref: 'main',
+                inputs: { 'pr-number': '1', instruction },
+              },
+            ]
+          : []
+        assert.deepEqual(writes.dispatches, expected)
+        assert.deepEqual(core.outputs, {})
+        assert.deepEqual(core.failures, [])
+      })
+    }
+
+    it('limits the whole instruction to 4000 characters', async () => {
+      const { writes } = await select([handled()], { requested: '', context: comment(`/copilot-fix ${'x'.repeat(5000)}`) })
+      assert.equal(writes.dispatches[0].inputs.instruction.length, 4000)
+      assert.ok(writes.dispatches[0].inputs.instruction.startsWith('Fra @maintainer: x'))
+    })
+
+    it('does not log who wrote the command', async () => {
+      const { core } = await select([handled()], { requested: '', context: comment('/copilot-fix Gjør noe', 'reader') })
+      assert.doesNotMatch(core.logs.join('\n'), /reader/)
+    })
+
+    it('ignores an edited command', async () => {
+      const { writes } = await select([handled()], {
+        requested: '',
+        context: comment('/copilot-fix Gjør noe', 'maintainer', 1, true, 'edited'),
+      })
+      assert.deepEqual(writes.dispatches, [])
+    })
+
+    it('ignores a command on an issue', async () => {
+      const { writes } = await select([handled()], { requested: '', context: comment('/copilot-fix Gjør noe', 'maintainer', 1, false) })
+      assert.deepEqual(writes.dispatches, [])
+    })
+
+    it('ignores a command on a PR that is not from Dependabot', async () => {
+      const { writes } = await select([major({ user: { login: 'someone' } })], {
+        requested: '',
+        context: comment('/copilot-fix Gjør noe'),
+      })
+      assert.deepEqual(writes.dispatches, [])
+    })
   })
 
   it('rejects a PR number that is not a number', async () => {
