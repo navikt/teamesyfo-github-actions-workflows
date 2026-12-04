@@ -1,6 +1,6 @@
 name: Shared files rollout
 
-# Opens or updates one pull request per repository in .github/shared-files.yaml
+# Opens one new pull request per repository in .github/shared-files.yaml
 # whose dependency-updates.instructions.md differs from the template in
 # docs/templates. It writes no other file and never merges. Runs only when
 # started manually on the default branch, and only shows what it would do
@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       apply:
-        description: "Open or update pull requests. Without this, the run only lists what it would do."
+        description: "Create new pull requests. Without this, the run only lists what it would do."
         type: boolean
         default: false
       repositories:
@@ -36,20 +36,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Require the App settings
-        env:
-          APPLY: ${{ inputs.apply }}
-          CLIENT_ID: ${{ vars.SHARED_FILES_APP_CLIENT_ID }}
-          ROLLOUT_APP_SLUG: ${{ vars.SHARED_FILES_ROLLOUT_APP_SLUG }}
+      - name: Require the write App for apply
+        if: inputs.apply && vars.SHARED_FILES_APP_CLIENT_ID == ''
         run: |
-          if [ -z "$ROLLOUT_APP_SLUG" ]; then
-            echo "::error::Set the repository variable SHARED_FILES_ROLLOUT_APP_SLUG. See docs/shared-files.md."
-            exit 1
-          fi
-          if [ "$APPLY" = "true" ] && [ -z "$CLIENT_ID" ]; then
-            echo "::error::Set SHARED_FILES_APP_CLIENT_ID and SHARED_FILES_APP_PRIVATE_KEY in the environment shared-files-rollout. See docs/shared-files.md."
-            exit 1
-          fi
+          echo "::error::Configure the GitHub App in shared-files-rollout. See docs/shared-files.md."
+          exit 1
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,23 +73,11 @@ jobs:
           permission-contents: ${{ inputs.apply && 'write' || 'read' }}
           permission-pull-requests: ${{ inputs.apply && 'write' || 'read' }}
 
-      # With apply, the token must come from the App that owns the rollout's
-      # pull requests, or the ownership checks would compare the wrong App.
-      - name: Check the App
-        if: inputs.apply
-        env:
-          TOKEN_APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
-          ROLLOUT_APP_SLUG: ${{ vars.SHARED_FILES_ROLLOUT_APP_SLUG }}
-        run: |
-          if [ "$TOKEN_APP_SLUG" != "$ROLLOUT_APP_SLUG" ]; then
-            echo "::error::The App in shared-files-rollout is not SHARED_FILES_ROLLOUT_APP_SLUG."
-            exit 1
-          fi
-
       - name: Roll out
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
-          APP_SLUG: ${{ vars.SHARED_FILES_ROLLOUT_APP_SLUG }}
+          # This token can read the source even when the App only covers one consumer.
+          SOURCE_TOKEN: ${{ github.token }}
           APPLY: ${{ inputs.apply }}
           REPOSITORIES: ${{ steps.select.outputs.names }}
         run: |

@@ -24,15 +24,15 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test shared-files
+        run: ruby .github/scripts/shared-files.test.rb
+
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
 
       - name: Test dependabot-automerge
         run: node --test actions/dependabot-automerge/automerge.test.js
-
-      - name: Test shared-files
-        run: ruby .github/scripts/shared-files.test.rb
 
       - name: Test gradle-constraint-check
         run: node --test actions/gradle-constraint-check/constraint-check.test.js

@@ -5,10 +5,9 @@ excludeAgent: "cloud-agent"
 
 <!--
   Managed by navikt/teamesyfo-github-actions-workflows, adapted from
-  navikt/lumi. Do not edit this copy: a weekly check compares it byte for byte
-  with docs/templates/dependency-updates.instructions.md, and the rollout
-  replaces it. Put repository-specific rules in a separate .instructions.md
-  file with the same applyTo. See docs/shared-files.md.
+  navikt/lumi. Put repository-specific rules in a separate .instructions.md
+  file with the same applyTo. For the template and rollout instructions see
+  https://github.com/navikt/teamesyfo-github-actions-workflows/blob/main/docs/shared-files.md.
 -->
 
 # Reviewing dependency updates
@@ -51,9 +50,10 @@ Work in this order, so that the most important evidence comes first:
   4. The release notes and commits that Dependabot copied into the pull request
      description. They are often shortened or only a link, and Maven updates
      often have none. Say what they contain and what they leave out.
-- Always try routes 1 and 2 before you say that a source is unavailable. When a
-  route fails, name the tool, the repository and the error in the review, for
-  example "`get_release_by_tag` on owner/repo: 404".
+- Use the tools available in this review. If upstream search and repository
+  tools are unavailable, use the Dependabot excerpts and the consumer code.
+  Name the missing evidence and what a human still needs to check. Report a
+  tool error only if you observed it.
 - In a large changelog, read the full sections for those versions instead of
   searching it for keywords.
 - Search this repository for the affected APIs, configuration and build

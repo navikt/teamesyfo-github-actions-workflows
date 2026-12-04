@@ -5,90 +5,45 @@ require "tempfile"
 require "uri"
 require_relative "shared-files"
 
-# Answers GET requests from a fixed map and records every write. Like
-# GitHub, it rejects a ref update without force unless the new commit
-# descends from the current tip of the branch. ancestors maps a commit to its
-# older ancestors.
+# Records writes and implements the create-only behavior of POST /git/refs.
 class FakeGitHub
-  attr_reader :writes, :refs, :responses
+  attr_reader :writes, :responses, :reads
+  attr_accessor :after_write, :before_write
 
-  # author is the login that pull requests created through the fake get.
-  def initialize(responses, refs: {}, ancestors: {}, author: nil)
-    @author = author
+  def initialize(responses)
     @responses = responses
-    @refs = refs
-    @ancestors = ancestors
-    @parents = {}
-    @changed = {}
     @writes = []
+    @reads = []
   end
 
-  def after_get(&block)
-    @after_get = block
-  end
-
-  def after_write(&block)
-    @after_write = block
-  end
-
-  # The block decides which writes fail, as GitHub would with an error.
-  def fail_write(&block)
-    @fail_write = block
-  end
-
-  # A comparison with a commit that the fake created lists the paths that its
-  # tree write changed, unless the test gave another response.
   def get(path)
-    created = path[%r{/compare/[^.]+\.\.\.(new\d+)\z}, 1]
-    generated = created && { "ahead_by" => 1, "files" => @changed[created].map { |file| { "filename" => file } } }
-    branch = path[%r{/git/ref/heads/(.+)\z}, 1]
-    response = if branch && @refs.key?(branch)
-                 @refs[branch] && { "object" => { "sha" => @refs[branch] } }
-               else
-                 @responses.fetch(path) { generated }
-               end
-    @after_get&.call(path)
-    response.is_a?(Array) ? response.map { |item| with_current_head(item) } : response
-  end
-
-  # A pull request's head is the current tip of its branch.
-  def with_current_head(item)
-    ref = item.is_a?(Hash) && item.dig("head", "ref")
-    return item unless ref && @refs.key?(ref)
-
-    item.merge("head" => item["head"].merge("sha" => @refs[ref]))
+    @reads << path
+    @responses[path]
   end
 
   def write(method, path, body)
-    raise SharedFiles::Error, "GitHub #{method}: HTTP 500" if @fail_write&.call(method, path)
-
-    response = { "sha" => "new#{@writes.length + 1}" }
-    @changed[response["sha"]] = body["tree"].map { |entry| entry["path"] } if path.end_with?("/git/trees")
-    if path.end_with?("/git/commits")
-      @parents[response["sha"]] = body["parents"]
-      @changed[response["sha"]] = @changed[body["tree"]]
-    end
-    if path.end_with?("/git/refs")
-      branch = body["ref"].delete_prefix("refs/heads/")
-      raise SharedFiles::Error, "GitHub POST: HTTP 422" if @refs[branch]
-
-      @refs[branch] = body["sha"]
-    elsif path.include?("/git/refs/heads/")
-      branch = path.split("/git/refs/heads/").last
-      parent = Array(@parents[body["sha"]]).first
-      fast_forward = [parent, *@ancestors[parent]].include?(@refs[branch])
-      raise SharedFiles::Error, "GitHub PATCH: HTTP 422" unless body["force"] || fast_forward
-
-      @refs[branch] = body["sha"]
-    elsif path.end_with?("/pulls")
-      response = { "number" => 9, "user" => { "login" => @author }, "base" => { "ref" => body["base"] },
-                   "head" => { "ref" => body["head"], "sha" => @refs[body["head"]],
-                               "repo" => { "full_name" => path[%r{/repos/([^/]+/[^/]+)/}, 1] } } }
-      list = "#{path}?state=open&head=navikt:#{URI.encode_www_form_component(body['head'])}"
-      @responses[list] = Array(@responses[list]) + [response]
-    end
+    @before_write&.call(method, path, body)
     @writes << [method, path, body]
-    @after_write&.call(method, path)
+    response = case [method, path.split("/").last]
+               when ["POST", "trees"]
+                 { "sha" => "new-tree" }
+               when ["POST", "commits"]
+                 { "sha" => "new-commit" }
+               when ["POST", "refs"]
+                 key = "#{path.delete_suffix('refs')}ref/#{body.fetch('ref').delete_prefix('refs/')}"
+                 raise SharedFiles::Error, "GitHub POST: HTTP 422" if @responses[key]
+
+                 @responses[key] = { "object" => { "sha" => body.fetch("sha") } }
+               when ["POST", "pulls"]
+                 repo = path.delete_suffix("/pulls")
+                 { "number" => 17, "head" => { "sha" => @responses.fetch("#{repo}/git/ref/heads/#{body.fetch('head')}").dig("object", "sha") },
+                   "base" => { "ref" => body.fetch("base"), "sha" => @responses.fetch("#{repo}/git/ref/heads/#{body.fetch('base')}").dig("object", "sha") } }
+               when ["PATCH", "17"]
+                 raise "unexpected PR mutation" unless body == { "state" => "closed" }
+               else
+                 raise "unexpected write to #{path}"
+               end
+    @after_write&.call(method, path, body)
     response
   end
 end
@@ -253,14 +208,14 @@ class SharedFilesCheckTest < Minitest::Test
   def test_a_repository_that_cannot_be_checked_does_not_stop_the_others
     deep = { SharedFiles::TARGET => TEMPLATE,
              ".github/instructions/deep.instructions.md" => "---\napplyTo: \"#{'{' * 5000}a#{'}' * 5000}\"\n---\n" }
-    github = FakeGitHub.new(repository_responses("deep", deep).merge(repository_responses("ok", SharedFiles::TARGET => TEMPLATE)))
+    github = FakeGitHub.new(repository_responses("deep", deep).merge(repository_responses("ok", { SharedFiles::TARGET => TEMPLATE })))
     out, = capture_io { assert_equal 1, SharedFiles.check(github, %w[deep ok], template: TEMPLATE) }
     assert_includes out, "- ❌ deep"
     assert_includes out, "- ✅ ok"
   end
 
   def test_an_archived_repository_in_the_manifest_fails_the_check
-    github = FakeGitHub.new("/repos/navikt/old" => { "archived" => true })
+    github = FakeGitHub.new({ "/repos/navikt/old" => { "archived" => true } })
     out, = capture_io { assert_equal 1, SharedFiles.check(github, %w[old], template: TEMPLATE) }
     assert_includes out, "- ⚠️ old kunne ikke sjekkes: repoet er arkivert"
   end
@@ -283,13 +238,30 @@ class SharedFilesCheckTest < Minitest::Test
     end
   end
 
-  def test_a_selection_without_names_is_rejected_unless_it_is_blank
+  def test_only_omitted_or_empty_selections_mean_all_repositories
     all = SharedFiles.repositories
     assert_equal all, SharedFiles.select_repositories(nil)
-    assert_equal all, SharedFiles.select_repositories(" ")
+    assert_equal all, SharedFiles.select_repositories("")
+    assert_raises(SharedFiles::Error) { SharedFiles.select_repositories(" ") }
     assert_equal %w[lumi], SharedFiles.select_repositories(" lumi, ")
     assert_raises(SharedFiles::Error) { SharedFiles.select_repositories(" , ") }
     assert_raises(SharedFiles::Error) { SharedFiles.select_repositories("lumi,ukjent") }
+  end
+
+  def test_rate_limits_stop_the_batch_and_hide_the_response_body
+    github = FakeGitHub.new({})
+    def github.get(_path)
+      raise SharedFiles::StopRun, "GitHubs API-grense er nådd"
+    end
+    out, = capture_io { assert_equal 1, SharedFiles.check(github, %w[first later]) }
+    assert_includes out, "Sjekken er stoppet"
+    refute_includes out, "later"
+
+    response = Net::HTTPForbidden.new("1.1", "403", "Forbidden")
+    response["x-ratelimit-remaining"] = "0"
+    http = Object.new
+    http.define_singleton_method(:request) { |_| response }
+    assert_raises(SharedFiles::StopRun) { SharedFiles::GitHub.new("token", http: http).get("/repos/closed") }
   end
 
   def test_http_errors_do_not_show_the_request_path
@@ -306,296 +278,230 @@ end
 class SharedFilesRolloutTest < Minitest::Test
   TEMPLATE = "---\napplyTo: \"**/package.json\"\n---\n\n# New\n"
   REPO = "/repos/navikt/example"
+  SOURCE = "/repos/#{SharedFiles::SELF}"
   TARGET = SharedFiles::TARGET
   BRANCH = SharedFiles::ROLLOUT_BRANCH
-  APP = "teamesyfo-automerge[bot]"
+  REF = "#{REPO}/git/ref/heads/#{BRANCH}"
   PULLS = "#{REPO}/pulls?state=open&head=navikt:shared-files%2Fdependency-updates-instructions"
 
-  def compare(files: [TARGET], ahead_by: 1)
-    { "ahead_by" => ahead_by, "files" => files.map { |file| file.is_a?(Hash) ? file : { "filename" => file } } }
+  def setup
+    @file = { "filename" => TARGET, "status" => "modified",
+              "sha" => Digest::SHA1.hexdigest("blob #{TEMPLATE.bytesize}\0#{TEMPLATE}") }
+    @source = FakeGitHub.new({
+      "#{SOURCE}/commits?per_page=1" => [{ "sha" => "current" }],
+      "#{SOURCE}/contents/#{SharedFiles::TEMPLATE}?ref=current" => blob(TEMPLATE),
+      "#{SOURCE}/contents/#{SharedFiles::MANIFEST}?ref=current" => blob(File.read(File.join(SharedFiles::ROOT, SharedFiles::MANIFEST))),
+    })
   end
 
-  # A repository whose default branch main is at abc123. pull is an open pull
-  # request from the rollout branch at p1, branch a leftover rollout branch.
-  def repository(target_content, pull: nil, pull_content: nil, pull_mode: "100644", branch: nil, compare: self.compare)
-    files = { ".github/dependabot.yml" => "version: 2\nupdates: []\n" }
-    files[TARGET] = target_content if target_content
-    responses = repository_responses("example", files).merge(
-      PULLS => pull ? [pull] : [],
-      "#{REPO}/git/commits/abc123" => { "tree" => { "sha" => "tree-abc123" } },
-      "#{REPO}/git/commits/p1" => { "tree" => { "sha" => "tree-p1" } },
-    )
-    if pull_content
-      responses["#{REPO}/git/trees/p1?recursive=1"] =
-        { "tree" => [{ "path" => TARGET, "type" => "blob", "mode" => pull_mode, "sha" => "p1-target" }] }
-      responses["#{REPO}/git/blobs/p1-target"] = blob(pull_content)
-    end
-    if pull
-      responses["#{REPO}/compare/main...p1"] = compare
-    end
-    if branch
-      responses["#{REPO}/git/ref/heads/#{BRANCH}"] = { "object" => { "sha" => branch } }
-      responses["#{REPO}/compare/abc123...#{branch}"] = compare
-    end
-    ancestors = branch && compare["ahead_by"] == 0 ? { "abc123" => [branch] } : {}
-    FakeGitHub.new(responses, refs: { BRANCH => pull ? "p1" : branch }, ancestors: ancestors, author: APP)
-  end
-
-  def pull(user: APP, number: 7, base: "main")
-    { "number" => number, "user" => { "login" => user }, "base" => { "ref" => base },
-      "head" => { "ref" => BRANCH, "sha" => "p1", "repo" => { "full_name" => "navikt/example" } } }
+  def repository(content = nil)
+    files = { "biome.json" => "{}" }
+    files[TARGET] = content if content
+    FakeGitHub.new(repository_responses("example", files).merge(
+      PULLS => [],
+      "#{REPO}/git/commits/abc123" => { "tree" => { "sha" => "parent-tree" } },
+      "#{REPO}/compare/abc123...new-commit" => { "files" => [@file] },
+    ))
   end
 
   def rollout(github, apply: true)
-    SharedFiles::Rollout.new(github, template: TEMPLATE, source: "navikt/x@deadbeef", app_login: APP)
-                        .run("example", apply: apply)
+    SharedFiles::Rollout.new(github, template: TEMPLATE, source_github: @source).run("example", apply: apply)
   end
 
-  def calls(github)
-    github.writes.map { |method, path, _| [method, path.delete_prefix(REPO)] }
+  def with_pull(github)
+    github.responses[PULLS] = [{ "head" => { "sha" => "pull-head", "repo" => { "full_name" => "navikt/example" } },
+                                 "base" => { "ref" => "main" } }]
+    github.responses["#{REPO}/compare/abc123...pull-head"] = { "files" => [@file] }
+    github
   end
 
-  def test_an_up_to_date_repository_gets_no_pull_request
-    github = repository(TEMPLATE)
-    assert_equal "à jour", rollout(github)
+  def test_checked_in_template_and_its_copy
+    actual = SharedFiles.template
+    assert_empty SharedFiles.apply_to_violations(SharedFiles::TEMPLATE, actual)
+    assert_equal actual, File.read(File.join(SharedFiles::ROOT, TARGET))
+  end
+
+  def test_rejects_an_invalid_source_template_before_reading_repositories
+    github = repository
+    assert_raises(SharedFiles::Error) do
+      SharedFiles::Rollout.new(github, template: TEMPLATE.sub("package.json", "_.json"), source_github: @source)
+    end
+    assert_empty github.reads
     assert_empty github.writes
   end
 
-  def test_an_outdated_repository_gets_a_pull_request_with_only_the_template
-    github = repository("# Old\n")
-    assert_equal "åpnet PR", rollout(github)
+  def test_current_file_and_dry_run_make_no_writes
+    current = repository(TEMPLATE)
+    assert_equal "à jour", rollout(current)
+    assert_empty current.writes
+    dry = repository
+    assert_equal "ville åpnet PR", rollout(dry, apply: false)
+    assert_empty dry.writes
+    assert_empty @source.reads
+  end
 
-    assert_equal [%w[POST /git/trees], %w[POST /git/commits], %w[POST /git/refs], %w[POST /pulls]], calls(github)
+  def test_new_branch_and_pr_use_the_checked_file_and_revisions
+    github = repository("older")
+    github.responses.fetch("#{REPO}/git/trees/abc123?recursive=1")["tree"].last["mode"] = "100755"
+    assert_equal "åpnet PR", rollout(github)
+    assert_equal [["POST", "#{REPO}/git/trees"], ["POST", "#{REPO}/git/commits"], ["POST", "#{REPO}/git/refs"], ["POST", "#{REPO}/pulls"]],
+                 github.writes.map { |method, path, _| [method, path] }
     tree, commit, ref, pull = github.writes.map(&:last)
-    assert_equal({ "base_tree" => "tree-abc123",
-                   "tree" => [{ "path" => TARGET, "mode" => "100644", "type" => "blob", "content" => TEMPLATE }] }, tree)
+    assert_equal({ "base_tree" => "parent-tree", "tree" => [{ "path" => TARGET, "mode" => "100755", "type" => "blob", "content" => TEMPLATE }] }, tree)
     assert_equal ["abc123"], commit.fetch("parents")
-    assert_equal({ "ref" => "refs/heads/#{BRANCH}", "sha" => "new2" }, ref)
+    assert_equal({ "ref" => "refs/heads/#{BRANCH}", "sha" => "new-commit" }, ref)
     assert_equal({ "head" => BRANCH, "base" => "main" }, pull.slice("head", "base"))
+    assert_includes pull.fetch("body"), "/blob/current/#{SharedFiles::TEMPLATE}"
+    refute_includes github.reads, "#{REPO}/git/blobs/example-0" # unrelated biome.json
   end
 
-  def test_a_dry_run_writes_nothing
-    github = repository("# Old\n")
-    assert_equal "ville åpnet PR", rollout(github, apply: false)
+  def test_rerunning_an_obsolete_source_or_manifest_makes_no_writes
+    [SharedFiles::TEMPLATE, SharedFiles::MANIFEST].each do |path|
+      key = "#{SOURCE}/contents/#{path}?ref=current"
+      original = @source.responses[key]
+      @source.responses[key] = blob("changed on main")
+      github = repository
+      assert_raises(SharedFiles::StopRun) { rollout(github) }
+      assert_empty github.writes
+      @source.responses[key] = original
+    end
+  end
+
+  def test_stale_source_stops_the_batch
+    github = repository
+    @source.responses["#{SOURCE}/contents/#{SharedFiles::TEMPLATE}?ref=current"] = blob("changed")
+    out, = capture_io { assert_equal 1, SharedFiles.rollout(github, %w[example later], apply: true, source_github: @source) }
+    assert_includes out, "Utrullingen er stoppet"
+    refute_includes github.reads, "/repos/navikt/later"
     assert_empty github.writes
   end
 
-  def test_an_open_pull_request_with_the_template_is_left_alone
-    github = repository("# Old\n", pull: pull, pull_content: TEMPLATE)
-    assert_equal "PR-en er allerede à jour", rollout(github)
+  def test_existing_proposal_is_reported_without_modification
+    github = with_pull(repository("old"))
+    assert_match(/åpen PR foreslår gjeldende mal/, rollout(github))
+    assert_empty github.writes
+    github.responses["#{REPO}/compare/abc123...pull-head"]["files"].first["sha"] = "older"
+    assert_match(/krever gjennomgang/, assert_raises(SharedFiles::Error) { rollout(github) }.message)
     assert_empty github.writes
   end
 
-  def test_an_open_pull_request_with_an_older_template_gets_a_commit_on_its_tip
-    github = repository("# Old\n", pull: pull, pull_content: "# Older\n")
-    assert_equal "oppdaterte PR-en", rollout(github)
-    assert_equal [%w[POST /git/trees], %w[POST /git/commits], ["PATCH", "/git/refs/heads/#{BRANCH}"]], calls(github)
-    assert_equal "new2", github.refs[BRANCH]
+  def test_rollback_with_an_old_pr_requires_manual_review
+    github = with_pull(repository(TEMPLATE))
+    assert_match(/bør lukkes/, assert_raises(SharedFiles::Error) { rollout(github) }.message)
+    assert_empty github.writes
   end
 
-  def test_a_leftover_branch_that_main_contains_moves_forward
-    github = repository("# Old\n", branch: "old1", compare: compare(ahead_by: 0))
-    assert_equal "åpnet PR", rollout(github)
-    assert_equal ["PATCH", "/git/refs/heads/#{BRANCH}"], calls(github)[2]
-    assert_equal false, github.writes[2].last.fetch("force")
+  def test_proposals_with_other_changes_another_base_or_multiple_prs_require_review
+    [->(g) { g.responses[PULLS].first["base"]["ref"] = "other" },
+     ->(g) { g.responses[PULLS] << g.responses[PULLS].first },
+     ->(g) { g.responses["#{REPO}/compare/abc123...pull-head"]["files"] << { "filename" => "other" } }].each do |change|
+      github = with_pull(repository)
+      change.call(github)
+      assert_match(/krever gjennomgang/, assert_raises(SharedFiles::Error) { rollout(github) }.message)
+      assert_empty github.writes
+    end
   end
 
-  def test_a_push_after_the_check_stops_the_update
-    github = repository("# Old\n", pull: pull, pull_content: "# Older\n")
-    github.after_get { |path| github.refs[BRANCH] = "p2" if path.end_with?("/compare/main...p1") }
+  def test_leftover_branch_is_never_reused
+    github = repository
+    github.responses[REF] = { "object" => { "sha" => "old" } }
+    assert_match(/uten åpen PR/, assert_raises(SharedFiles::Error) { rollout(github) }.message)
+    assert_empty github.writes
+  end
+
+  def test_another_creator_wins_the_race_to_create_a_branch
+    github = repository
+    github.before_write = lambda do |_, path, _|
+      github.responses[REF] = { "object" => { "sha" => "other" } } if path.end_with?("/git/refs")
+    end
     assert_raises(SharedFiles::Error) { rollout(github) }
-    assert_equal "p2", github.refs[BRANCH]
-    refute_includes calls(github).map(&:first), "PATCH"
+    assert_equal "other", github.responses[REF].dig("object", "sha")
+    refute github.writes.any? { |_, path, _| path.end_with?("/pulls") }
   end
 
-  # Pushes right after the last check before the pull request is opened.
-  def push_before_opening(github)
-    github.after_get { |path| github.refs[BRANCH] = "intruder" if path == PULLS && github.refs[BRANCH].to_s.start_with?("new") }
-  end
-
-  def test_a_push_before_the_pull_request_is_opened_closes_it
-    github = repository("# Old\n")
-    push_before_opening(github)
-    error = assert_raises(SharedFiles::Error) { rollout(github) }
-    assert_match(/PR-en er lukket/, error.message)
-    assert_equal ["PATCH", "#{REPO}/pulls/9", { "state" => "closed" }], github.writes.last
-  end
-
-  def test_a_pull_request_that_cannot_be_closed_is_reported
-    github = repository("# Old\n")
-    push_before_opening(github)
-    github.fail_write { |method, path| method == "PATCH" && path.include?("/pulls/") }
-    error = assert_raises(SharedFiles::Error) { rollout(github) }
-    assert_match(/kunne ikke lukkes/, error.message)
-    refute_match(/9/, error.message)
-  end
-
-  def test_the_commit_is_built_on_the_checked_default_branch
-    github = repository("# Old\n")
-    github.after_get do |path|
-      github.responses["#{REPO}/git/ref/heads/main"] = { "object" => { "sha" => "zzz" } } if path.include?("/git/trees/")
+  def test_a_commit_with_another_change_is_never_published
+    [[@file, { "filename" => "other" }], [@file.merge("status" => "renamed")], [@file.merge("sha" => "wrong")]].each do |files|
+      github = repository
+      github.responses["#{REPO}/compare/abc123...new-commit"] = { "files" => files }
+      assert_raises(SharedFiles::Error) { rollout(github) }
+      refute github.responses.key?(REF)
     end
-    assert_equal "åpnet PR", rollout(github)
-    assert_equal ["abc123"], github.writes[1].last.fetch("parents")
   end
 
-  def test_a_managed_path_that_is_not_a_regular_file_is_never_replaced
-    github = repository(nil)
-    github.responses["#{REPO}/git/trees/abc123?recursive=1"]["tree"] << { "path" => "#{TARGET}/x", "type" => "blob", "mode" => "100644" }
-    error = assert_raises(SharedFiles::Error) { rollout(github) }
-    assert_match(/ikke en vanlig fil/, error.message)
+  def test_unsafe_paths_or_an_unreadable_pr_list_stop_the_rollout
+    %w[040000 120000 160000].each do |mode|
+      github = repository("older")
+      github.responses.fetch("#{REPO}/git/trees/abc123?recursive=1")["tree"].last["mode"] = mode
+      assert_raises(SharedFiles::Error) { rollout(github) }
+      assert_empty github.writes
+    end
+    github = repository
+    github.responses.fetch("#{REPO}/git/trees/abc123?recursive=1")["tree"] << { "path" => ".github/instructions", "type" => "blob", "mode" => "120000" }
+    assert_raises(SharedFiles::Error) { rollout(github, apply: false) }
     assert_empty github.writes
-  end
 
-  def test_a_commit_that_changes_more_than_the_managed_file_is_never_used
-    github = repository("# Old\n")
-    github.responses["#{REPO}/compare/abc123...new2"] = compare(files: [TARGET, "x"])
+    github = repository
+    github.responses.delete(PULLS)
     assert_raises(SharedFiles::Error) { rollout(github) }
-    assert_equal [%w[POST /git/trees], %w[POST /git/commits]], calls(github)
-  end
-
-  def test_a_symlink_in_the_pull_request_is_never_replaced
-    github = repository("# Old\n", pull: pull, pull_content: "# Older\n", pull_mode: "120000")
-    error = assert_raises(SharedFiles::Error) { rollout(github) }
-    assert_match(/ikke en vanlig fil/, error.message)
     assert_empty github.writes
   end
 
-  def test_pull_requests_that_change_before_the_update_stop_it
-    github = repository("# Old\n", pull: pull, pull_content: "# Older\n")
-    github.after_write { |_method, path| github.responses[PULLS] = [] if path.end_with?("/git/commits") }
-    error = assert_raises(SharedFiles::Error) { rollout(github) }
-    assert_match(/branchen er ikke endret/, error.message)
-    refute_includes calls(github).map(&:first), "PATCH"
-  end
-
-  def test_pull_requests_that_change_during_the_update_are_reported
-    github = repository("# Old\n", pull: pull, pull_content: "# Older\n")
-    github.after_write do |method, _path|
-      github.responses[PULLS] = [pull, pull(user: "someone", number: 8)] if method == "PATCH"
-    end
-    error = assert_raises(SharedFiles::Error) { rollout(github) }
-    assert_match(/Sjekk branchen og PR-ene manuelt/, error.message)
-  end
-
-  def test_a_pull_request_opened_before_the_branch_is_written_stops_it
-    github = repository("# Old\n")
-    github.after_write { |_method, path| github.responses[PULLS] = [pull(user: "someone")] if path.end_with?("/git/commits") }
-    error = assert_raises(SharedFiles::Error) { rollout(github) }
-    assert_match(/branchen er ikke endret/, error.message)
-    assert_equal [%w[POST /git/trees], %w[POST /git/commits]], calls(github)
-  end
-
-  def test_another_pull_request_opened_with_the_new_one_is_reported
-    github = repository("# Old\n")
-    github.after_write do |_method, path|
-      github.responses[PULLS] += [pull(number: 10)] if path.end_with?("/pulls")
-    end
-    error = assert_raises(SharedFiles::Error) { rollout(github) }
-    assert_match(/Sjekk branchen og PR-ene manuelt/, error.message)
-  end
-
-  def test_a_pull_request_whose_head_or_base_changes_after_the_update_is_reported
-    cases = {
-      "push after the update" => ->(github) { github.refs[BRANCH] = "intruder" },
-      "new base" => ->(github) { github.responses[PULLS] = [pull(base: "other")] },
-    }
-    cases.each do |name, change|
-      github = repository("# Old\n", pull: pull, pull_content: "# Older\n")
-      github.after_write { |method, _path| change.call(github) if method == "PATCH" }
-      error = assert_raises(SharedFiles::Error, name) { rollout(github) }
-      assert_match(/Sjekk branchen og PR-ene manuelt/, error.message, name)
+  def test_branch_or_pr_changes_before_opening_leave_the_branch_for_inspection
+    [->(g) { g.responses[REF]["object"]["sha"] = "other" },
+     ->(g) { with_pull(g) },
+     ->(g) { g.responses[REPO]["default_branch"] = "trunk" }].each do |change|
+      github = repository
+      github.after_write = ->(_, path, _) { change.call(github) if path.end_with?("/git/refs") }
+      assert_raises(SharedFiles::Error) { rollout(github) }
+      refute github.writes.any? { |_, path, _| path.end_with?("/pulls") }
     end
   end
 
-  def test_a_push_after_the_new_pull_request_is_opened_is_reported
-    github = repository("# Old\n")
-    github.after_write { |_method, path| github.refs[BRANCH] = "intruder" if path.end_with?("/pulls") }
+  def test_failure_to_close_a_new_pr_requests_manual_cleanup
+    github = repository
+    github.before_write = lambda do |method, path, _|
+      github.responses[REF]["object"]["sha"] = "changed" if path == "#{REPO}/pulls"
+      raise SharedFiles::Error, "GitHub PATCH: HTTP 403" if method == "PATCH"
+    end
     error = assert_raises(SharedFiles::Error) { rollout(github) }
-    assert_match(/Sjekk branchen og PR-ene manuelt/, error.message)
+    assert_match(/lukk den manuelt/, error.message)
   end
 
-  def test_changes_after_the_branch_is_written_stop_the_new_pull_request
-    cases = {
-      "reopened pull request" => ->(github) { github.responses[PULLS] = [pull(user: "someone", base: "other")] },
-      "push" => ->(github) { github.refs[BRANCH] = "intruder" },
-    }
-    cases.each do |name, change|
-      github = repository("# Old\n")
-      github.after_write { |_method, path| change.call(github) if path.end_with?("/git/refs") }
-      error = assert_raises(SharedFiles::Error, name) { rollout(github) }
-      assert_match(/ingen PR er åpnet/, error.message, name)
-      refute_includes calls(github), %w[POST /pulls], name
+  def test_a_concurrent_fast_forward_is_safe_only_while_the_target_and_pr_diff_still_match
+    cases = [
+      [nil, nil, "abc123", [@file], true],
+      ["old", {}, "abc123", [@file], true],
+      ["old", { "sha" => "local-change" }, "abc123", [@file], false],
+      ["old", { "mode" => "100755" }, "abc123", [@file], false],
+      [nil, {}, "abc123", [@file], false],
+      ["old", nil, "abc123", [@file], false],
+      ["old", {}, "older-ancestor", [@file], false],
+      ["old", {}, "abc123", [@file, { "filename" => "extra" }], false],
+    ]
+    cases.each do |previous, change, ancestor, diff, safe|
+      github = repository(previous)
+      github.before_write = lambda do |_, path, _|
+        github.responses["#{REPO}/git/ref/heads/main"]["object"]["sha"] = "advanced" if path == "#{REPO}/pulls"
+      end
+      target = { "path" => TARGET, "type" => "blob", "mode" => "100644", "sha" => "example-1" }
+      github.responses["#{REPO}/git/trees/advanced?recursive=1"] = { "tree" => change ? [target.merge(change)] : [] }
+      github.responses["#{REPO}/compare/advanced...new-commit"] = { "merge_base_commit" => { "sha" => ancestor }, "files" => diff }
+      if safe
+        assert_equal "åpnet PR", rollout(github)
+        refute github.writes.any? { |method, _, _| method == "PATCH" }
+      else
+        assert_raises(SharedFiles::Error) { rollout(github) }
+        assert_equal ["PATCH", "#{REPO}/pulls/17", { "state" => "closed" }], github.writes.last
+      end
     end
   end
 
-  def test_a_switch_of_the_default_branch_stops_the_rollout
-    [repository("# Old\n"), repository("# Old\n", pull: pull, pull_content: "# Older\n")].each do |github|
-      github.after_write { |_method, path| github.responses[REPO]["default_branch"] = "trunk" if path.end_with?("/git/commits") }
-      error = assert_raises(SharedFiles::Error) { rollout(github) }
-      assert_match(/default-branchen ble byttet/, error.message)
-      assert_equal [%w[POST /git/trees], %w[POST /git/commits]], calls(github)
-    end
-  end
-
-  def test_a_leftover_branch_that_changes_is_never_moved
-    github = repository("# Old\n", branch: "old1", compare: compare(ahead_by: 0))
-    github.after_write { |_method, path| github.refs[BRANCH] = "abc123" if path.end_with?("/git/commits") }
-    error = assert_raises(SharedFiles::Error) { rollout(github) }
-    assert_match(/er ikke flyttet/, error.message)
-    refute_includes calls(github).map(&:first), "PATCH"
-  end
-
-  def test_a_reset_of_the_default_branch_stops_the_rollout
-    github = repository("# Old\n")
-    github.after_write do |_method, path|
-      github.responses["#{REPO}/compare/main...new2"] = compare(files: [TARGET, "x"]) if path.end_with?("/git/commits")
-    end
-    error = assert_raises(SharedFiles::Error) { rollout(github) }
-    assert_match(/mer enn/, error.message)
-    assert_equal [%w[POST /git/trees], %w[POST /git/commits]], calls(github)
-  end
-
-  def test_a_default_branch_with_the_rollout_branch_name_is_never_written
-    github = repository("# Old\n")
-    github.responses[REPO]["default_branch"] = BRANCH
-    github.refs[BRANCH] = "abc123"
-    error = assert_raises(SharedFiles::Error) { rollout(github) }
-    assert_match(/default-branchen heter/, error.message)
-    assert_empty github.writes
-  end
-
-  def test_a_push_during_the_final_check_is_reported
-    github = repository("# Old\n", pull: pull, pull_content: "# Older\n")
-    github.after_get do |path|
-      github.refs[BRANCH] = "intruder" if path == "#{REPO}/compare/main...new2" && calls(github).map(&:first).include?("PATCH")
-    end
-    error = assert_raises(SharedFiles::Error) { rollout(github) }
-    assert_match(/Sjekk branchen og PR-ene manuelt/, error.message)
-  end
-
-  def test_a_branch_shared_by_several_pull_requests_is_never_changed
-    github = repository("# Old\n", pull: pull, pull_content: "# Older\n")
-    github.responses[PULLS] = [pull, pull(user: "someone", number: 8)]
-    error = assert_raises(SharedFiles::Error) { rollout(github) }
-    assert_match(/flere åpne PR-er/, error.message)
-    assert_empty github.writes
-  end
-
-  def test_changes_that_the_rollout_did_not_make_are_never_touched
-    cases = {
-      "pull request by someone else" => repository("# Old\n", pull: pull(user: "someone"), pull_content: "# Older\n"),
-      "pull request that changes another file" => repository("# Old\n", pull: pull, pull_content: "# Older\n",
-                                                                       compare: compare(files: [TARGET, "x"])),
-      "pull request that renames another file" =>
-        repository("# Old\n", pull: pull, pull_content: "# Older\n",
-                               compare: compare(files: [{ "filename" => TARGET, "previous_filename" => "x" }])),
-      "leftover branch with its own commits" => repository("# Old\n", branch: "old1", compare: compare(ahead_by: 1)),
-    }
-    cases.each do |name, github|
-      error = assert_raises(SharedFiles::Error, name) { rollout(github) }
-      assert_match(/Rydd opp manuelt/, error.message, name)
-      assert_empty github.writes, name
+  def test_only_the_just_created_pr_is_closed_when_its_revisions_change
+    [REF, "#{REPO}/git/ref/heads/main"].each do |ref|
+      github = repository
+      github.before_write = ->(_, path, _) { github.responses[ref]["object"]["sha"] = "other" if path == "#{REPO}/pulls" }
+      assert_match(/PR-en er lukket/, assert_raises(SharedFiles::Error) { rollout(github) }.message)
+      assert_equal [["PATCH", "#{REPO}/pulls/17", { "state" => "closed" }]], github.writes.select { |method, _, _| method == "PATCH" }
     end
   end
 end

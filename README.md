@@ -34,7 +34,7 @@ Dette repoet samler reusable workflows og composite actions for Team eSyfo sine 
 
 ## Delte filer i teamets repoer
 
-[`shared-files-check.yaml`](.github/workflows/shared-files-check.yaml) sjekker hver uke at repoene i [`.github/shared-files.yaml`](.github/shared-files.yaml) har en byte-lik `dependency-updates.instructions.md` og følger reglene for `biome.json`, `dependabot.yml` og `applyTo`. [`shared-files-rollout.yaml`](.github/workflows/shared-files-rollout.yaml) startes manuelt. Den viser først bare hva den ville gjort, og åpner eller oppdaterer PR-er med malen bare med `apply`. Se [docs/shared-files.md](docs/shared-files.md).
+[`shared-files-check.yaml`](.github/workflows/shared-files-check.yaml) sjekker at repoene i [`.github/shared-files.yaml`](.github/shared-files.yaml) har en byte-lik `dependency-updates.instructions.md` og følger reglene for `biome.json`, `dependabot.yml` og `applyTo`. [`shared-files-rollout.yaml`](.github/workflows/shared-files-rollout.yaml) startes manuelt. Den viser først bare hva den ville gjort, og åpner nye PR-er med malen når du velger `apply`. Kjør sjekken manuelt under innføring. Sett repovariabelen `SHARED_FILES_CHECK_ENABLED=true` når første utrulling er gjennomgått og sjekken er grønn, for å starte mandagssjekken. Se [docs/shared-files.md](docs/shared-files.md).
 
 ## Oppsettguider
 
@@ -44,7 +44,7 @@ Dette repoet samler reusable workflows og composite actions for Team eSyfo sine 
 - [docs/dependabot-automerge.md](docs/dependabot-automerge.md) — oppsett for `dependabot-automerge-v2.yaml` og migrering fra v1
 - [docs/dependabot-copilot-fix.md](docs/dependabot-copilot-fix.md) — pilot der Copilot retter Dependabot-PR-er som v2 overlater til et menneske
 - [docs/gradle-constraint-check.md](docs/gradle-constraint-check.md) — oppsett for `gradle-constraint-check.yaml`
-- [docs/shared-files.md](docs/shared-files.md) — avvikssjekk og utrulling av delte filer, og oppsett av GitHub-appen
+- [docs/shared-files.md](docs/shared-files.md) — avvikssjekk og utrulling av delte filer, og oppsett av GitHub-appene
 
 ## Versjoner
 

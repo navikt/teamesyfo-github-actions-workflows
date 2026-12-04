@@ -1,6 +1,6 @@
 # Delte filer i teamets repoer
 
-Noen filer skal være like i alle teamets repoer. Dette repoet eier malen, sjekker hver uke at repoene følger den, og åpner PR-er når noen starter utrullingen. Alt annet i repoene er lokalt.
+Noen filer skal være like i alle teamets repoer. Dette repoet eier malen, sjekker at repoene følger den, og åpner PR-er når noen starter utrullingen. Alt annet i repoene er lokalt.
 
 Repoene står i [`.github/shared-files.yaml`](../.github/shared-files.yaml).
 
@@ -13,7 +13,9 @@ Repoene står i [`.github/shared-files.yaml`](../.github/shared-files.yaml).
 | Hver `npm`-oppdatering i `dependabot.yml` ignorerer major-versjoner av `@types/node`, med en liste `update-types: ["version-update:semver-major"]`, eller uten nøklene `update-types` og `versions`. Alle ignore-regler for `@types/node` med `update-types` må ha en liste. | Repoer med npm i Dependabot. | Repoet selv |
 | Hver `.github/instructions/**/*.instructions.md` har `applyTo`. Ingen glob, og ingen variant av en glob med `{a,b}`, er tom, har `\` eller har en del som begynner med `_.`. En glob med mer enn 1000 varianter eller klammer som ikke går opp, regnes som ugyldig. | Alle repoene. | Repoet selv |
 
-Copilot code review leser bare instruksjonene i repoet til PR-en, fra head-branchen. Derfor må filen ligge i hvert repo, og den kan ikke arves fra et annet repo eller fra organisasjonen.
+Denne filen gir Copilot code review stispesifikke instrukser for avhengighetsoppdateringer. Copilot leser filen fra PR-ens head-branch. Organisasjonsinstrukser gjelder på organisasjonsnivå. [Instrukser for Copilot](https://docs.github.com/en/copilot/concepts/prompting-and-context/custom-instructions)
+
+Den agentiske workflowen `dependabot-copilot-fix` har en egen import og en kompilert workflow i konsumentrepoet. Følg [installasjons- og oppgraderingsguiden](dependabot-copilot-fix.md) for å endre hvilken versjon som kjører der.
 
 ## Lokale regler
 
@@ -21,7 +23,7 @@ Ikke rediger `dependency-updates.instructions.md` i et repo. Avvikssjekken melde
 
 ## Avvikssjekken
 
-[`shared-files-check.yaml`](../.github/workflows/shared-files-check.yaml) kjører hver mandag, og når noen starter den manuelt på default-branchen. Den leser default-branchen i hvert repo og skriver avvikene i job summary. Jobben feiler når et repo har avvik eller ikke kan leses. Den skriver ingenting i repoene.
+[`shared-files-check.yaml`](../.github/workflows/shared-files-check.yaml) kan kjøres manuelt på default-branchen fra første dag. Sett repovariabelen `SHARED_FILES_CHECK_ENABLED=true` når oppsettet og første utrulling er ferdige og en manuell sjekk er grønn. Da kjører sjekken også hver mandag. Den leser default-branchen i hvert repo og skriver avvikene i job summary. Jobben feiler når et repo har avvik eller ikke kan leses. Den skriver ingenting i repoene.
 
 Med lese-appen leser jobben med et token som bare har `contents: read`. Uten den bruker jobben `GITHUB_TOKEN`, som bare kan lese offentlige repoer. Interne repoer, for eksempel `esyfo-mcp`, blir da meldt som at de ikke kunne sjekkes. Jobben får aldri nøkkelen til appen som kan skrive.
 
@@ -31,36 +33,26 @@ Et arkivert repo som fortsatt står i manifestet, får sjekken til å feile. Fje
 
 ## Utrullingen
 
-[`shared-files-rollout.yaml`](../.github/workflows/shared-files-rollout.yaml) kjører bare når noen starter den manuelt på default-branchen.
+Start **Shared files rollout** manuelt på default-branchen. La `apply` være avslått for å se hva som trengs. `repositories` tar imot reponavn fra manifestet, adskilt med komma. Et tomt felt velger alle. Ukjente navn og et felt med bare skilletegn stopper jobben.
 
-- Uten `apply` viser den bare hva den ville gjort. Da bruker den lese-appen, eller `GITHUB_TOKEN` når lese-appen ikke er satt opp. Repovariabelen `SHARED_FILES_ROLLOUT_APP_SLUG` må være satt også da, fordi den sier hvilke PR-er som er utrullingens.
-- Med `apply` åpner eller oppdaterer den PR-er med skrive-appen. Bare en kjøring med `apply` får miljøet med nøkkelen til den.
-- `repositories` begrenser kjøringen til noen av repoene i manifestet, adskilt med komma. Tom betyr alle. Et navn som ikke står i manifestet, eller en verdi med bare skilletegn, stopper jobben før den lager et token.
-- For hvert repo der filen avviker eller mangler, åpner den én PR fra branchen `shared-files/dependency-updates-instructions` mot default-branchen. PR-en endrer bare `dependency-updates.instructions.md`.
-- Finnes det en åpen PR fra branchen, legger den en ny commit på den, eller lar den være når den allerede har malen. Den gjenbruker bare en PR som appen har åpnet mot default-branchen, og som totalt bare endrer `dependency-updates.instructions.md`. En PR som døper om en annen fil til denne, godtas ikke. Det gjør heller ikke flere åpne PR-er fra branchen, eller en PR der malstien er en symlenke eller mappe.
-- Finnes branchen uten åpen PR, flytter den branchen fram bare når default-branchen allerede inneholder alle commitene på den, for eksempel etter en merge.
-- I alle andre tilfeller melder den repoet som feilet og rører ingenting. Da må noen rydde opp i branchen manuelt.
-- Den force-pusher aldri. Hver commit lages på den tippen den har sjekket. Før branchen flyttes, sjekker den at commiten bare endrer `dependency-updates.instructions.md`. GitHub avviser oppdateringen hvis noen har pushet i mellomtiden. PR-ene fra branchen sjekkes på nytt rett før og rett etter at branchen flyttes: at det er én åpen PR, at den er utrullingens mot default-branchen, og at head-commiten er den forventede. Endrer de seg før, flyttes ikke branchen. En ny PR åpnes bare når branchen fortsatt peker på utrullingens commit og ingen PR er åpen fra den. Endrer noe seg etter at branchen er flyttet, melder utrullingen repoet som feilet, slik at noen kan sjekke det. Byttes default-branchen under kjøringen, eller endres den slik at PR-en ville fått andre endringer enn malfilen, stopper den. Den stopper også for et repo der default-branchen heter `shared-files/dependency-updates-instructions`. GitHub åpner en PR fra branchen, ikke fra en commit. Peker ikke den nye PR-en på commiten som utrullingen laget, lukker utrullingen den igjen og melder repoet som feilet.
-- Den viser ikke PR-numre eller andre detaljer fra repoene, bare en fast status per repo.
-- Den merger aldri, og den retter ikke de andre reglene.
+Med `apply` oppretter jobben én ny branch og én PR i hvert repo som trenger malen. Branchen heter `shared-files/dependency-updates-instructions`. Jobben kontrollerer at commiten bare endrer malfilen, og at den har det forventede innholdet. Før hver opprettelse leser den malen og manifestet fra samme, gjeldende commit i kilderepoet. Har en av filene endret seg siden kjøringen startet, stopper utrullingen. Start i så fall en ny workflow fra default-branchen.
 
-### Når utrullingen feiler for et repo
+| Tilstand i konsumentrepoet | Hva skjer |
+|---|---|
+| Filen er à jour og det er ingen åpen PR fra branchen | Ferdig. |
+| En åpen PR foreslår bare gjeldende mal mot default-branchen | Jobben viser at forslaget allerede er åpent. Gjennomgå PR-en. |
+| Det finnes en annen åpen PR fra branchen, eller default-branchen allerede har malen mens en PR er åpen | Jobben ber om manuell gjennomgang. Lukk et foreldet forslag før det merges. |
+| Filen avviker og branchen finnes uten åpen PR | Sjekk diff og historikk. Ta vare på arbeid som skal beholdes, slett utrullingsbranchen når det er trygt, og start en ny kjøring for repoet. |
 
-En feil etter at branchen er skrevet kan etterlate branchen `shared-files/dependency-updates-instructions` med en ny commit, og kanskje en åpen eller lukket PR. Det kan for eksempel skje når PR-en ikke kan åpnes eller lukkes. Neste kjøring melder repoet som feilet igjen til dette er ryddet:
+GitHub oppretter branchen bare hvis navnet er ledig. En avbrutt kjøring etter dette punktet kan etterlate en branch. En vanlig oppdatering på default-branchen kan gå gjennom mens PR-en åpnes dersom malstien er uendret og PR-en fortsatt bare foreslår riktig mal. Hvis head byttes, basen spoles tilbake eller en av sjekkene svikter, forsøker jobben å lukke den nyopprettede PR-en. Se gjennom branchen og eventuelle åpne PR-er før du prøver igjen. Mennesker avgjør hvilke PR-er som merges.
 
-1. Lukk åpne PR-er fra branchen som utrullingen ikke kan bruke: PR-er som en annen enn skrive-appen har åpnet, PR-er mot en annen base enn default-branchen, og PR-er som endrer mer enn `dependency-updates.instructions.md`. Er det flere åpne PR-er fra branchen, beholder du høyst én av dem. Ta vare på arbeidet i en PR du lukker, slik steg 2 beskriver.
-2. Sammenlign branchen med default-branchen.
-   - Endrer den bare `dependency-updates.instructions.md`, kan du slette branchen. Neste kjøring lager den på nytt.
-   - Har den andre endringer, kan de være noen andres arbeid. Lag en ny branch fra den med et annet navn, slik at arbeidet blir tatt vare på, og slett deretter `shared-files/dependency-updates-instructions`.
-3. Start utrullingen på nytt for repoet.
-Slik endrer du malen:
+### Endre malen og rull den ut
 
-1. Endre `docs/templates/dependency-updates.instructions.md` i en PR, og merge den.
-2. Start **Shared files rollout** uten `apply`, og les summary.
-3. Start den igjen med `apply`.
-4. Review og merge PR-ene i repoene.
+1. Oppdater `docs/templates/dependency-updates.instructions.md` og den identiske kopien i `.github/instructions/` i samme PR. CI sjekker `applyTo` og at de to filene er byte-like.
+2. Etter merge, start en tørrkjøring og les summary. Bruk først `repositories` med ett navngitt repo, og kjør deretter med `apply` for samme utvalg.
+3. Les diffen mot den gamle filen før merge. Flytt eventuelle regler repoet fortsatt trenger til en separat instruksjonsfil. Når piloten er gjennomgått, velg de øvrige repoene.
 
-En åpen Dependabot-PR får de nye instruksjonene først når Dependabot rebaser den. Se [docs/dependabot-automerge.md](dependabot-automerge.md).
+En åpen Dependabot-PR får nye reviewinstruksjoner ved neste rebase. Se [veiledningen om Dependabot](dependabot-automerge.md).
 
 ## Oppsett av GitHub-appene
 
@@ -85,14 +77,13 @@ I dette repoet:
 
 1. Opprett miljøene `shared-files-read` og `shared-files-rollout` i Settings -> Environments. Begrens begge til default-branchen under **Deployment branches and tags** ved å velge **Selected branches and tags** og legge bare til default-branchen. Ikke legg required reviewers på `shared-files-read`, fordi avvikssjekken kjører etter tidsplan. `shared-files-rollout` kan ha required reviewers. Test miljøene slik [docs/dependabot-automerge.md](dependabot-automerge.md#quick-start) beskriver, før du legger inn nøklene. Kjører en jobb før miljøet finnes, oppretter GitHub miljøet uten branchregler.
 2. Legg inn **miljøvariabelen** `SHARED_FILES_APP_CLIENT_ID` og **miljøhemmeligheten** `SHARED_FILES_APP_PRIVATE_KEY` i hvert miljø. I hvert miljø skal de høre til appen for det miljøet. Legg aldri nøkkelen til skrive-appen i `shared-files-read`.
-3. Legg inn **repovariabelen** `SHARED_FILES_ROLLOUT_APP_SLUG` med slugen til skrive-appen. Utrullingen bruker den til å kjenne igjen sine egne PR-er, også i en tørrkjøring. Med `apply` stopper den hvis appen i `shared-files-rollout` har en annen slug.
 
 ## Kjøre lokalt
 
 ```sh
 ruby .github/scripts/shared-files.test.rb
 GH_TOKEN=$(gh auth token) ruby .github/scripts/shared-files.rb check
-GH_TOKEN=$(gh auth token) APP_SLUG="appens-slug" ruby .github/scripts/shared-files.rb rollout --repositories bro-frontend
+GH_TOKEN=$(gh auth token) ruby .github/scripts/shared-files.rb rollout --repositories bro-frontend
 ```
 
-`rollout` skriver bare med `--apply`. `APP_SLUG` er slugen til skrive-appen, som eier utrullingens PR-er.
+`rollout` starter i tørrkjøringsmodus. Workflowen bruker sitt innebygde lesetoken til kilderepoet og et separat token til de valgte konsumentrepoene. For lokal `--apply` må `SOURCE_TOKEN` eller `GH_TOKEN` ha lesetilgang til kilderepoet.
