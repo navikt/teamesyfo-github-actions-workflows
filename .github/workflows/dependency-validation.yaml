@@ -290,7 +290,7 @@ jobs:
             test "$LOCAL" = success
             python3 .github/scripts/dependency-validation/findings.py compare "$RUNNER_TEMP/reports" "$PROFILE"
           fi
-          gh api "repos/$GITHUB_REPOSITORY/code-scanning/alerts?pr=$NUMBER&state=open&per_page=1" | jq -e 'length == 0'
+          node .github/scripts/dependency-validation/open-alerts.cjs "$native"
       - name: Kontroller publiserte sjekker og statuser på PR-committen
         id: external
         if: always()

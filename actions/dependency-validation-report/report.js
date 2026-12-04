@@ -57,7 +57,7 @@ function summary(env, assessed, runUrl) {
   const body = [
     '### Validering', '', conclusion, '',
     `- Bygg og tester: ${result(build)}`,
-    `- Øvrige GitHub-sjekker på commiten: ${result(env.CHECKS_RESULT)}`,
+    `- Kontroll av publiserte GitHub-sjekker og statuser: ${result(env.CHECKS_RESULT)}`,
     `- Code Scanning: ${result(scan)}`,
     `- Test av kjørende applikasjon: ${result(smoke)}`,
     `- Deploy til dev med etterkontroll: ${result(deploy)}`, '',

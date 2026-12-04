@@ -133,3 +133,25 @@ test('en avvist bestilling forklares i samme kommentar med mulighet for nytt for
   assert.equal(f.dispatches.length, 1)
   assert.doesNotMatch(f.analysis.body, /kunne ikke bestilles/)
 })
+
+test('draft-jobben har rettighetene GitHub krever og kjører aldri PR-kode', () => {
+  const ruby = 'puts JSON.generate(YAML.safe_load(File.read(ARGV[0]).split(/^---\\s*$/, 3)[1]).fetch("jobs").fetch("validated"))'
+  const draft = JSON.parse(execFileSync('ruby', ['-rjson', '-ryaml', '-e', ruby, filename], { encoding: 'utf8' }))
+  assert.deepEqual(draft.permissions, { contents: 'write', 'pull-requests': 'write' })
+  assert.ok(draft.steps.every(step => !step.uses))
+  const toggle = draft.steps.find(step => step.run.includes('gh pr ready'))
+  assert.ok(toggle)
+  assert.equal(toggle.if, "steps.mode.outputs.ci_start == 'automatic'")
+  assert.match(toggle.run, /"\$GITHUB_REF" = "refs\/heads\/\$BASE"/)
+})
+
+test('bare rapportjobben i konsumentmalen kan bytte reviewstatus', () => {
+  const file = path.join(__dirname, '../../docs/templates/dependency-validation.yaml')
+  const ruby = 'puts JSON.generate(YAML.safe_load(File.read(ARGV[0])).fetch("jobs"))'
+  const jobs = JSON.parse(execFileSync('ruby', ['-rjson', '-ryaml', '-e', ruby, file], { encoding: 'utf8' }))
+  assert.deepEqual(jobs.report.permissions, { actions: 'read', contents: 'write', 'pull-requests': 'write' })
+  assert.ok(Object.values(jobs.validate.permissions).every(permission => permission === 'read'))
+  assert.deepEqual(jobs.report.steps.map(step => step.uses), [
+    'navikt/teamesyfo-github-actions-workflows/actions/dependency-validation-report@<full commit SHA>',
+  ])
+})
