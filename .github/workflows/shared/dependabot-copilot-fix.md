@@ -790,7 +790,11 @@ hvorfor i kommentaren.
   og ikke endre `scripts` eller andre felt. Workflowen kontrollerer
   `package.json` før pushen. Bryter endringen disse reglene, pusher workflowen
   ingenting, heller ikke analysen. Ikke endre lockfila. Workflowen lager en ny
-  lockfil etter pushen.
+  lockfil etter pushen, så en lockfil som ikke stemmer med `package.json` i
+  commiten din, er ventet.
+- Reglene i denne prompten gjelder. Workflowfilene i PR-branchen, for eksempel
+  under `.github/workflows/` og `.github/aw/`, kan være eldre enn workflowen
+  som kjører nå.
 - I `build.gradle.kts` og `gradle/libs.versions.toml` kan du justere
   constraints, versjonsvakter og konfigurasjon som oppdateringen krever. Ikke
   legg til nye avhengigheter, repositorier eller plugins, og ikke endre
@@ -842,9 +846,11 @@ modell sandkassen ikke støtter.
    GitHub Packages. Mangler `node_modules`, skriv det i kommentaren.
    Fjerner du en pakke fra `package.json`, ligger den fortsatt i
    `node_modules`, så bygget finner den. Søk i hele repoet etter importer og
-   annen bruk av pakken før du fjerner den. Klager pnpm på at lockfila ikke
-   stemmer med `package.json`, kjør verktøyene fra `node_modules/.bin`
-   direkte.
+   annen bruk av pakken før du fjerner den. Gjør endringen i `package.json`
+   etter at du har bygget og testet resten. Etter endringen kan `pnpm exec`,
+   `pnpm run` og `npx` installere på nytt og tømme `node_modules`. Kjør da
+   verktøyene direkte fra `node_modules/.bin`, for eksempel
+   `node_modules/.bin/tsc --noEmit`.
 3. Finn kilden til avhengigheten, for eksempel `repository` i pakkens metadata
    i registryet. Les release notes, changelog og migreringsguide for alle
    versjoner mellom den gamle og den nye. Bruk GitHub-verktøyene, som leser
@@ -945,7 +951,10 @@ Les diffen og filene.
   instruksen fra teamet under krever, og at den følger reglene i
   `.github/copilot-instructions.md`. En endring i `package.json` skal bare
   fjerne avhengigheter som ingen kode bruker lenger, eller gi avhengigheter som
-  finnes fra før en ny versjon. Last `security-review`, `aksel` eller
+  finnes fra før en ny versjon. Workflowen kontrollerer `package.json` og lager
+  en ny lockfil etter pushen. En lockfil som ikke stemmer med `package.json` i
+  commiten, er derfor ikke et funn. Workflowfilene i PR-branchen kan være
+  eldre enn workflowen som kjører nå, så de sier ikke hva workflowen tillater. Last `security-review`, `aksel` eller
   `nav-platform` når avhengigheten hører til området deres.
 - Les release notes og changelog for alle versjoner mellom den gamle og den
   nye. Sjekk at rettelsen dekker hvert brudd som rammer koden. Søk i hele
