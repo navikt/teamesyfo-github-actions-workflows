@@ -3,6 +3,8 @@ description: >-
   Selects a Dependabot pull request for the agentic workflow
   dependabot-copilot-fix before it spends AI credits. A PR qualifies when CI is
   red on its head, or when the automerge policy leaves the update for a human.
+  On a comment that starts with /copilot-fix from someone with write access,
+  starts the workflow with the rest of the comment as an instruction.
   Uses only the job token. Never checks out or runs code from a pull request.
   See docs/dependabot-copilot-fix.md.
 
@@ -11,6 +13,12 @@ inputs:
     description: >-
       One Dependabot PR to check. Empty starts the workflow again for the oldest
       PR that qualifies.
+    required: false
+    default: ""
+  instruction:
+    description: >-
+      Extra instruction from a team member, set by /copilot-fix. A PR with an
+      instruction qualifies even when the agent has handled it before.
     required: false
     default: ""
   workflow-file:
@@ -44,6 +52,7 @@ runs:
       env:
         ACTION_PATH: ${{ github.action_path }}
         REQUESTED: ${{ inputs.pr-number }}
+        INSTRUCTION: ${{ inputs.instruction }}
         WORKFLOW_FILE: ${{ inputs.workflow-file }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       with:
@@ -54,6 +63,7 @@ runs:
             context,
             core,
             requested: process.env.REQUESTED,
+            instruction: process.env.INSTRUCTION,
             defaultBranch: process.env.DEFAULT_BRANCH,
             workflowFile: process.env.WORKFLOW_FILE,
           })

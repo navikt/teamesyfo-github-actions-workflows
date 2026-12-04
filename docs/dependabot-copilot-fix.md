@@ -10,8 +10,8 @@ The agent replaces the Copilot code review of these pull requests. A review that
 
 1. The schedule runs at :15 and :45 between 07 and 15 on weekdays, Oslo time, a quarter of an hour after v2. The selector `actions/dependabot-automerge/copilot-fix` checks the open Dependabot pull requests, oldest first, without AI. It starts the workflow again with the number of the first pull request that qualifies. When no pull request qualifies, the agent does not start.
 2. A pull request qualifies when CI is red on its head commit, or when the [policy](dependabot-automerge.md#policy) of v2 leaves the update for a human. The selector uses the same `classifyUpdate` as v2. The newest Copilot review of the same update, if any, is passed to the agent as context.
-3. The selector skips a pull request that is a draft, targets another branch, comes from a fork, has commits from others than Dependabot, already has the label `copilot-fix`, or changed while the selector read it.
-4. The agent reads the release notes, changelog and migration guide between the two versions, the code, the end of the log of each failed CI job and any Copilot review. It fixes what the update requires, and builds and tests locally. The workflow fetches the logs with `actions: read` before the agent starts, installs npm dependencies with `packages: read` and `--ignore-scripts` when the repository has `pnpm-lock.yaml`, and provides a writable Gradle home and a copy of the JDK truststore, because the sandbox cannot write to `~/.gradle` and cannot read the JDK's `cacerts` link. The repository decides how in the section «Bygg og verifiser».
+3. The selector skips a pull request that is a draft, targets another branch, comes from a fork, has commits from others than Dependabot, or changed while the selector read it. It also skips a pull request with the label `copilot-fix`, unless Dependabot has changed the update since the analysis. The workflow marks the analysis comment with the analysed commit (`<!-- copilot-fix-head <sha> -->`), and the selector compares its dependencies and versions with the head, as v2 does for Copilot reviews.
+4. The agent reads the release notes, changelog and migration guide between the two versions, through the GitHub tools for public repositories and `curl` against GitHub and a list of documentation sites, the code, the end of the log of each failed CI job and any Copilot review. It fixes what the update requires, and builds and tests locally. The workflow fetches the logs with `actions: read` before the agent starts, installs npm dependencies with `packages: read` and `--ignore-scripts` when the repository has `pnpm-lock.yaml`, and provides a writable Gradle home and a copy of the JDK truststore, because the sandbox cannot write to `~/.gradle` and cannot read the JDK's `cacerts` link. The repository decides how in the section «Bygg og verifiser».
 5. The agent pushes one commit to the branch. The push stops when the head of the pull request has moved since the selection, when the push changes other files than `src/`, `build.gradle.kts` and `gradle/libs.versions.toml`, or when threat detection finds a problem. The head check runs just before the push, so a commit that arrives between the check and the push is not caught.
 6. The pull request gets the agent's comment: what changed upstream, what affects this repository, what it changed and ran, a recommendation and the uncertainty. After a push, the workflow adds a comment that tells how to start CI. The push uses `GITHUB_TOKEN`, so CI does not start by itself.
 7. Last, the workflow checks the pull request again and sets the label `copilot-fix`, so the next run skips it. The outcomes are:
@@ -20,7 +20,19 @@ The agent replaces the Copilot code review of these pull requests. A review that
    - No comment from this run, for example because the agent failed or threat detection stopped the outputs: the workflow comments with a link to the run, then sets the label. Remove the label to try again.
    - A call to GitHub fails: the step fails without the label, and a later run takes the pull request again.
    The head is checked before the comment check and again just before the label is set. A commit that arrives in the short window between the last check and the label is not caught.
-8. v2 does not merge the pull request after the push, because it has a commit that is not from Dependabot. A human must approve it.
+8. After a push, the workflow asks Copilot code review to review the agent's diff. A review of the diff needs no upstream sources, so it works also when `github-actions[bot]` requests it.
+9. When the run has set the label, the workflow starts the selector again, so the next pull request in the queue does not wait for the next half hour. Only one run is active at a time per repository. The concurrency group uses `queue: max`, so waiting runs, also a `/copilot-fix` run, wait in order and are not replaced.
+10. v2 does not merge the pull request after the push, because it has a commit that is not from Dependabot. A human must approve it.
+
+## /copilot-fix
+
+A team member with write access can comment on a Dependabot pull request:
+
+```
+/copilot-fix use the types from nav-dekoratoren-moduler and remove the unused import
+```
+
+The comment starts the selector, which checks the author's access without logging the author's name and that the pull request is from Dependabot, and starts the workflow with the text as an instruction. The pull request qualifies even when the agent has handled it before or it is a draft. The agent follows the instruction within the same rules and file limits, pushes one commit and comments. `/copilot-fix` without text asks for a new analysis. Only new comments count, not edited ones. The organization pays for the run.
 
 ## Setup
 
@@ -52,8 +64,16 @@ on:
   schedule:
     - cron: "15,45 7-15 * * 1-5"
       timezone: "Europe/Oslo"
+  # /copilot-fix <instruks> i en PR-kommentar. Velgeren sjekker skrivetilgang.
+  slash_command:
+    name: copilot-fix
+    events: [pull_request_comment]
   workflow_dispatch:
     inputs:
+      instruction:
+        description: Ekstra instruks fra /copilot-fix. Settes av velgeren.
+        required: false
+        type: string
       pr-number:
         description: Nummeret til én Dependabot-PR. Tom verdi velger den eldste PR-en som kvalifiserer, og starter workflowen på nytt for den.
         required: false
@@ -74,12 +94,19 @@ on:
       uses: navikt/teamesyfo-github-actions-workflows/actions/dependabot-automerge/copilot-fix@<sha> # vX.Y.Z
       with:
         pr-number: ${{ github.event.inputs.pr-number }}
+        instruction: ${{ github.event.inputs.instruction }}
 
 if: github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && needs.pre_activation.outputs.pr_number != ''
 
 concurrency:
-  group: dependabot-copilot-fix
+  # Én kjøring om gangen per repo. queue: max holder alle ventende kjøringer i
+  # kø i stedet for å erstatte dem, opptil 100. En /copilot-fix-instruks går
+  # da ikke tapt så lenge køen ikke er full.
+  # En kommentar starter bare velgeren og har egen gruppe, så den ikke venter
+  # bak en agentkjøring.
+  group: dependabot-copilot-fix${{ github.event_name == 'issue_comment' && format('-kommentar-{0}', github.event.comment.id) || '' }}
   cancel-in-progress: false
+  queue: max
   job-discriminator: ${{ github.run_id }}
 
 max-ai-credits: 1000
@@ -124,6 +151,8 @@ The compiled `.lock.yml` pins the selector and the shared file to commit SHAs. A
 
 ## Known limits
 
-- The selector picks one pull request per run, so a repository with many open major updates needs several runs.
-- The agent reads upstream sources with `curl` against GitHub. Sources outside GitHub and the package registries are not reachable.
+- The agent reaches only GitHub, the package registries and the documentation sites in the shared file. A repository can add its own sites under `network.allowed`.
+- The agent cannot change `package.json` or lockfiles. It describes such changes in the comment.
+- Every comment in the repository starts a short selector run in its own concurrency group, so it does not wait behind an agent run.
+- GitHub keeps at most 100 waiting runs per concurrency group. Further runs are cancelled.
 - A human can start CI without reading the diff. CI may then deploy the agent's code to dev.

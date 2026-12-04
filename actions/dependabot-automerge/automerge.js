@@ -654,8 +654,12 @@ const RED_CI_CONCLUSIONS = new Set(['failure', 'timed_out', 'startup_failure'])
 // the workflow for the oldest Dependabot PR that qualifies. A PR qualifies when
 // CI is red on its head, or when the automerge policy leaves the update for a
 // human. The newest Copilot review of the same update, if any, is context.
-async function selectCopilotFixCandidate({ github, context, core, requested, defaultBranch, workflowFile }) {
+async function selectCopilotFixCandidate({ github, context, core, requested, instruction = '', defaultBranch, workflowFile }) {
   const { owner, repo } = context.repo
+  if (context.eventName === 'issue_comment') {
+    await startCopilotFixFromCommand({ github, context, core, defaultBranch, workflowFile })
+    return
+  }
   if (requested && !/^[0-9]+$/.test(requested)) {
     core.setFailed('pr-number must be a number')
     return
@@ -668,7 +672,11 @@ async function selectCopilotFixCandidate({ github, context, core, requested, def
   for (const number of numbers) {
     const api = { github, owner, repo, pull_number: number }
     const { data: pull } = await github.rest.pulls.get({ owner, repo, pull_number: number })
-    const { reason, trigger, detail, reviewId } = await assessCopilotFixCandidate({ api, pull, defaultBranch })
+    // A team member asked for this run with /copilot-fix, so the PR qualifies
+    // even when the agent has handled it before.
+    const { reason, trigger, detail, reviewId } = instruction
+      ? assessInstructedPullRequest(pull, defaultBranch)
+      : await assessCopilotFixCandidate({ api, pull, defaultBranch })
     if (reason) {
       core.info(`PR #${number} hoppes over: ${reason}.`)
       continue
@@ -707,6 +715,10 @@ async function assessCopilotFixCandidate({ api, pull, defaultBranch }) {
   // checks and reviews below judge a head commit that nobody has checked.
   const head = commits.find((commit) => commit.sha === pull.head.sha)
   if (!head) return { reason: `head-commiten ${pull.head.sha} er ikke blant commitene, PR-en endret seg under valget` }
+  if (pull.labels?.some((label) => label.name === COPILOT_FIX_LABEL)) {
+    const analysedReason = await reasonToSkipAnalysedPullRequest({ api, head })
+    if (analysedReason) return { reason: analysedReason }
+  }
   const checkRuns = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: pull.head.sha, per_page: 100 })
   const redCi = checkRuns.some((run) => RED_CI_CONCLUSIONS.has(run.conclusion))
   const policy = classifyUpdate(parseUpdatedDependencies(head.commit.message), await dependabotEcosystem(api, pull))
@@ -721,14 +733,78 @@ async function assessCopilotFixCandidate({ api, pull, defaultBranch }) {
   }
 }
 
-function copilotFixPullRequestProblem(pull, defaultBranch) {
+// finalize marks the analysis comment with the head it analysed. A PR with the
+// label is analysed again only when Dependabot has changed the update since.
+// Only a marker that is the whole last non-blank line counts, the same rule as
+// in finalize. The agent writes the text above it, so other markers are not trusted.
+const ANALYSED_HEAD = /^<!-- copilot-fix-head ([0-9a-f]{40}) -->$/
+function lastNonBlankLine(text) {
+  return (text ?? '').split('\n').map((line) => line.trim()).filter(Boolean).at(-1)
+}
+
+async function reasonToSkipAnalysedPullRequest({ api, head }) {
+  const { github, owner, repo, pull_number } = api
+  const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pull_number, per_page: 100 })
+  const analysed = comments
+    .filter((comment) => comment.user?.login === 'github-actions[bot]')
+    .map((comment) => lastNonBlankLine(comment.body)?.match(ANALYSED_HEAD)?.[1])
+    .filter(Boolean)
+    .at(-1)
+  if (!analysed || analysed === head.sha) return 'har allerede etiketten copilot-fix'
+  const commit = await getCommitIfExists(api, analysed)
+  const key = updateKey(parseUpdatedDependencies(head.commit.message))
+  if (commit && key && updateKey(parseUpdatedDependencies(commit.commit.message)) === key) {
+    return 'har allerede etiketten copilot-fix, og Dependabot har ikke endret oppdateringen'
+  }
+  return null
+}
+
+function assessInstructedPullRequest(pull, defaultBranch) {
+  const reason = copilotFixPullRequestProblem(pull, defaultBranch, { allowDraft: true })
+  if (reason) return { reason }
+  return { trigger: 'et teammedlem ba om det med /copilot-fix', detail: 'instruks', reviewId: null }
+}
+
+const COPILOT_FIX_COMMAND = /^\/copilot-fix(?:\s+([\s\S]*))?$/
+const MAX_INSTRUCTION_LENGTH = 4000
+
+// Runs when someone comments on a PR. Starts the workflow with the text after
+// /copilot-fix as an instruction, when the author can write to the repository.
+async function startCopilotFixFromCommand({ github, context, core, defaultBranch, workflowFile }) {
+  const { owner, repo } = context.repo
+  const { issue, comment } = context.payload
+  // An edited comment would start the same request again.
+  if (context.payload.action !== 'created') return core.info('Bare nye kommentarer kan starte /copilot-fix.')
+  const match = comment?.body?.trim().match(COPILOT_FIX_COMMAND)
+  if (!match) return core.info('Kommentaren starter ikke med /copilot-fix.')
+  if (!issue?.pull_request) return core.info('/copilot-fix gjelder bare PR-er.')
+  const login = comment.user?.login
+  const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username: login })
+  if (!['admin', 'write'].includes(access.permission)) {
+    return core.info(`Kommentar ${comment.id}: forfatteren har ikke skrivetilgang til repoet.`)
+  }
+  const { data: pull } = await github.rest.pulls.get({ owner, repo, pull_number: issue.number })
+  const reason = copilotFixPullRequestProblem(pull, defaultBranch, { allowDraft: true })
+  if (reason) return core.info(`PR #${issue.number} hoppes over: ${reason}.`)
+  const text = (match[1] ?? '').trim() || 'Analyser PR-en på nytt.'
+  const instruction = `Fra @${login}: ${text}`.slice(0, MAX_INSTRUCTION_LENGTH)
+  core.info(`Kommentar ${comment.id} ba om /copilot-fix på PR #${issue.number}. Starter workflowen.`)
+  await github.rest.actions.createWorkflowDispatch({
+    owner,
+    repo,
+    workflow_id: workflowFile,
+    ref: defaultBranch,
+    inputs: { 'pr-number': String(issue.number), instruction },
+  })
+}
+
+function copilotFixPullRequestProblem(pull, defaultBranch, { allowDraft = false } = {}) {
   if (pull.state !== 'open') return 'er ikke åpen'
   if (pull.user?.login !== DEPENDABOT_LOGIN) return 'er ikke opprettet av Dependabot'
-  if (pull.draft) return 'er et utkast'
+  if (pull.draft && !allowDraft) return 'er et utkast'
   if (pull.base.ref !== defaultBranch) return 'går ikke mot standardbranchen'
   if (pull.head.repo?.full_name !== pull.base.repo.full_name) return 'kommer fra en fork'
   if (!DEPENDABOT_BRANCH.test(pull.head.ref)) return 'har et uventet branchnavn'
-  if (pull.labels?.some((label) => label.name === COPILOT_FIX_LABEL)) return 'har allerede etiketten copilot-fix'
   return null
 }
 
