@@ -486,17 +486,23 @@ modell sandkassen ikke støtter.
    er gitt, committer du ikke mer uten en ny review. Commiten du pusher, skal
    være den siste reviewen gjaldt.
 
-   Følgende teller som et åpent funn merket `material`:
-   - et funn merket `material`, uansett verdikt
-   - en review som mangler eller feiler
-   - et svar som ikke begynner med en gyldig verdikt
+   En review er godkjent bare når alt dette gjelder:
+   - Den gjelder commiten du skal pushe.
+   - Verdikten er `APPROVED` eller `CONCERNS`.
+   - Svaret er komplett, med funn per linse og en avslutning om hva som ble
+     lest.
+   - Ingen funn er merket `material`.
 
-   Ved et åpent `material` funn retter du funnet eller skaffer beviset,
-   verifiserer på nytt og ber om én ny review. Er funnet fortsatt åpent etter
-   den andre reviewen, pusher du ikke. Beskriv det i kommentaren i stedet.
+   Alt annet teller som et åpent funn, også uten `material`-merking. Det
+   gjelder `CHANGES_REQUIRED`, `MISSING_EVIDENCE`, en review som mangler eller
+   feiler, og et svar som er ufullstendig eller avkuttet.
+
+   Ved et åpent funn retter du funnet eller skaffer beviset, verifiserer på
+   nytt og ber om én ny review. Er den andre reviewen heller ikke godkjent,
+   pusher du ikke. Beskriv det åpne funnet i kommentaren i stedet.
 8. Kall `push_to_pull_request_branch` med `pull_request_number`
    ${{ github.event.inputs.pr-number }}, men bare hvis du har endret
-   noe som trengs.
+   noe som trengs, og den siste reviewen av commiten er godkjent.
 9. Kall `add_comment` på PR ${{ github.event.inputs.pr-number }} med en
    kort kommentar på norsk.
 
