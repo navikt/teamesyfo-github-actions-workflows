@@ -3,8 +3,8 @@
 // Checks the change that the agent in dependabot-copilot-fix makes to the root
 // package.json. The agent may only remove dependencies, or give an existing
 // dependency a new version from the registry, in the sections below. The
-// workflow runs this before the push and again on the pushed commit, and only
-// then updates the lockfile. See docs/dependabot-copilot-fix.md.
+// workflow checks the proposed manifests and prepares the matching lockfile
+// before the push. See docs/dependabot-copilot-fix.md.
 
 const fs = require('node:fs')
 const path = require('node:path')
@@ -17,13 +17,19 @@ const UNSUPPORTED_LOCKFILES = ['npm-shrinkwrap.json', 'yarn.lock', 'bun.lock', '
 const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/
 // A subset of the ranges that npm accepts. A range outside the subset is
 // rejected, which only stops the push.
-const NUMBER = String.raw`(?:0|[1-9]\d*)`
-const PART = String.raw`(?:0|[1-9]\d*|[xX*])`
+// Keep numeric components below Number.MAX_SAFE_INTEGER, including the next
+// upper bound that npm computes for partial, tilde and caret ranges.
+const NUMBER = String.raw`(?:0|[1-9]\d{0,14})`
+const WILDCARD = '[xX*]'
 const IDENTIFIER = String.raw`(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)`
 const PRERELEASE = String.raw`-${IDENTIFIER}(?:\.${IDENTIFIER})*`
 const BUILD = String.raw`\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*`
 // A prerelease or build needs a full version, as in semver.
-const VERSION = String.raw`v?(?:${NUMBER}\.${NUMBER}\.${NUMBER}(?:${PRERELEASE})?(?:${BUILD})?|${PART}(?:\.${PART}){0,2})`
+const FULL_VERSION = String.raw`${NUMBER}\.${NUMBER}\.${NUMBER}(?:${PRERELEASE})?(?:${BUILD})?`
+// Wildcards can replace only trailing numeric components: npm can treat 1.x.2
+// as a dist-tag, while 1.2.x is a range.
+const PARTIAL_VERSION = String.raw`(?:${NUMBER}(?:\.${NUMBER})?(?:\.${WILDCARD})?|${NUMBER}\.${WILDCARD}\.${WILDCARD}|${WILDCARD}(?:\.${WILDCARD}){0,2})`
+const VERSION = String.raw`v?(?:${FULL_VERSION}|${PARTIAL_VERSION})`
 const COMPARATOR = new RegExp(String.raw`^(?:[<>]=?|=|\^|~)?${VERSION}$`)
 const HYPHEN_RANGE = new RegExp(String.raw`^${VERSION} - ${VERSION}$`)
 const ALIAS = /^npm:((?:@[^@/\s]+\/)?[^@/\s]+)@(.+)$/

@@ -91,6 +91,8 @@ describe('checkPackageJsonChange', () => {
     ['a tarball URL as version', edit((p) => (p.dependencies.next = 'https://evil.example/next.tgz'))],
     ['a local path as version', edit((p) => (p.dependencies.next = 'file:../next'))],
     ['an alias to another package', edit((p) => (p.dependencies.next = 'npm:evil-next@^16.0.0'))],
+    ['a wildcard followed by a numeric component', edit((p) => (p.dependencies.next = '1.x.2'))],
+    ['a version exceeding the npm numeric range (npm dist-tag)', edit((p) => (p.dependencies.next = '9999999999999999.0.0'))],
     ['a dist-tag as version', edit((p) => (p.dependencies.next = 'latest'))],
     ['a version that is not a string', edit((p) => (p.dependencies.next = { version: '16.5.0' }))],
     ['a section that is not an object', edit((p) => (p.dependencies = ['next']))],

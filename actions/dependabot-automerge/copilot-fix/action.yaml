@@ -52,19 +52,16 @@ outputs:
 runs:
   using: "composite"
   steps:
-    # The runner unpacks a remote action in _actions/<owner>/<repo>/<ref>/<path>.
     - name: Find the commit of this action
       id: source
       shell: bash
       env:
-        ACTION_PATH: ${{ github.action_path }}
+        ACTION_REPOSITORY: ${{ github.action_repository }}
+        ACTION_REF: ${{ github.action_ref }}
       run: |
         set -euo pipefail
-        root=${ACTION_PATH%/actions/dependabot-automerge/copilot-fix}
-        ref=${root##*/}
-        repo=${root%/*}
-        if [[ "$repo" == */_actions/navikt/teamesyfo-github-actions-workflows && "$ref" =~ ^[0-9a-f]{40}$ ]]; then
-          echo "sha=$ref" >> "$GITHUB_OUTPUT"
+        if [[ "$ACTION_REPOSITORY" = navikt/teamesyfo-github-actions-workflows && "$ACTION_REF" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "sha=$ACTION_REF" >> "$GITHUB_OUTPUT"
         else
           echo "::warning::Actionen er ikke pinnet til en full commit-SHA. Agenten kan da ikke endre package.json."
         fi

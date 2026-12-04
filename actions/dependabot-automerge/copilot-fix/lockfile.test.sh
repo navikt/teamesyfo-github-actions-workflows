@@ -16,12 +16,15 @@ fail() {
 # A repository with left-pad and is-number in package.json and the lockfile.
 # The preinstall script shows whether the package manager ran scripts.
 fixture() {
-  local tool=$1 dir=$2
+  local tool=$1 dir=$2 pnpm_version=$3
   mkdir -p "$dir"
   cd "$dir"
   git init -q
   local manager=
-  [ "$tool" = pnpm ] && manager='"packageManager": "pnpm@10.12.1",'
+  if [ "$tool" = pnpm ]; then
+    manager="\"packageManager\": \"pnpm@$pnpm_version\","
+    printf "packages: ['.']\n" > pnpm-workspace.yaml
+  fi
   cat > package.json <<EOF
 {
   "name": "fixture",
@@ -35,6 +38,9 @@ EOF
     pnpm) corepack pnpm install --lockfile-only --ignore-scripts > /dev/null ;;
     npm) npm install --package-lock-only --ignore-scripts --no-audit --no-fund > /dev/null ;;
   esac
+  # The caller can have package-lock disabled. Our explicit lockfile operation
+  # must still update the committed npm lockfile.
+  if [ "$tool" = npm ]; then echo 'package-lock=false' > .npmrc; fi
   git add -A
   git -c user.name=test -c user.email=test@example.com commit -qm fixture
 }
@@ -43,50 +49,71 @@ remove_left_pad() {
   node -e 'const fs = require("fs"); const p = JSON.parse(fs.readFileSync("package.json")); delete p.dependencies["left-pad"]; fs.writeFileSync("package.json", JSON.stringify(p, null, 2) + "\n")'
 }
 
-for case in pnpm:pnpm-lock.yaml npm:package-lock.json; do
-  tool=${case%%:*}
-  lockfile=${case#*:}
-
-  fixture "$tool" "$work/$tool-removed"
-  remove_left_pad
-  out="$work/$tool-removed.out"
-  if ! GITHUB_OUTPUT="$out" "$script" "$tool" "$lockfile"; then
-    fail "$tool: lockfile.sh failed on a removed dependency"
+# Consumer repositories pin different pnpm majors through packageManager.
+for version in npm 10.12.1 11.3.0 12.4.1; do
+  if [ "$version" = npm ]; then
+    tool=npm
+    lockfile=package-lock.json
   else
-    grep -qx 'changed=true' "$out" || fail "$tool: expected changed=true"
-    grep -q 'left-pad' "$lockfile" && fail "$tool: left-pad is still in $lockfile"
-    grep -q 'is-number' "$lockfile" || fail "$tool: is-number is missing from $lockfile"
-    [ ! -e scripts-ran ] || fail "$tool: the preinstall script ran"
-    [ ! -e node_modules ] || fail "$tool: node_modules was created"
+    tool=pnpm
+    lockfile=pnpm-lock.yaml
   fi
+  fixture "$tool" "$work/$version" "$version"
 
-  fixture "$tool" "$work/$tool-other-file"
+  # This is the workflow input: one approved package removal plus a version
+  # change on an existing dependency, with the original committed lockfile.
   remove_left_pad
-  echo "module.exports = {}" > .pnpmfile.cjs
-  if GITHUB_OUTPUT=/dev/null "$script" "$tool" "$lockfile" > /dev/null 2>&1; then
-    fail "$tool: lockfile.sh ran with another changed file"
+  node -e 'const fs = require("fs"); const p = require("./package.json"); p.dependencies["is-number"] = "6.0.0"; fs.writeFileSync("package.json", JSON.stringify(p, null, 2) + "\n")'
+  out="$work/$version.out"
+  if ! GITHUB_OUTPUT="$out" "$script" "$tool" "$lockfile"; then
+    fail "$tool $version: lockfile.sh failed on a removal and version change"
+  else
+    grep -qx 'changed=true' "$out" || fail "$tool $version: expected changed=true"
+    grep -q 'left-pad' "$lockfile" && fail "$tool $version: left-pad is still in $lockfile"
+    grep -q '6.0.0' "$lockfile" || fail "$tool $version: the new version is missing from $lockfile"
+    grep -q '7.0.0' "$lockfile" && fail "$tool $version: the old version is still in $lockfile"
+    [ ! -e scripts-ran ] || fail "$tool $version: the preinstall script ran"
+    [ ! -e node_modules ] || fail "$tool $version: node_modules was created"
   fi
 done
 
-# A hook that the repository itself has committed would run with the token.
-hook='require("fs").writeFileSync("hook-ran", ""); module.exports = {}'
-for setup in "pnpmfile:.pnpmfile.cjs" "pnpmfile:pnpmfile.mjs" "workspace:pnpm-workspace.yaml"; do
-  kind=${setup%%:*}
-  file=${setup#*:}
-  dir="$work/pnpm-$kind-${file//\//_}"
-  fixture pnpm "$dir"
-  case "$kind" in
-    pnpmfile) echo "$hook" > "$file" ;;
-    workspace) printf 'configDependencies:\n  some-config: "1.0.0+sha512-x"\n' > "$file" ;;
+git clone -q "$work/npm" "$work/other-file"
+cd "$work/other-file"
+remove_left_pad
+touch other.txt
+if GITHUB_OUTPUT=/dev/null "$script" npm package-lock.json > /dev/null 2>&1; then
+  fail "lockfile.sh ran with another changed file"
+fi
+
+# These are settings that make regenerating a lockfile without the project's
+# normal configuration unsafe or inaccurate, including pnpm 10's manifest key.
+for setup in pnpmfile workspace manifest npmrc manager dev-manager; do
+  git clone -q "$work/11.3.0" "$work/unsupported-$setup"
+  cd "$work/unsupported-$setup"
+  case "$setup" in
+    pnpmfile) touch .pnpmfile.mjs ;;
+    workspace) printf "{'configDependencies': {'example': '1.0.0'}}\n" > pnpm-workspace.yaml ;;
+    manifest) node -e 'const fs = require("fs"); const p = require("./package.json"); p.pnpm = {configDependencies: {example: "1.0.0"}}; fs.writeFileSync("package.json", JSON.stringify(p))' ;;
+    npmrc) echo "global-pnpmfile = custom.cjs" > .npmrc ;;
+    manager) node -e 'const fs = require("fs"); const p = require("./package.json"); p.packageManager = "pnpm@latest"; fs.writeFileSync("package.json", JSON.stringify(p))' ;;
+    dev-manager) node -e 'const fs = require("fs"); const p = require("./package.json"); p.devEngines = { packageManager: { name: "yarn" } }; fs.writeFileSync("package.json", JSON.stringify(p))' ;;
   esac
   git add -A
-  git -c user.name=test -c user.email=test@example.com commit -qm hook
+  git -c user.name=test -c user.email=test@example.com commit -qm configuration
   remove_left_pad
-  if GITHUB_OUTPUT=/dev/null "$script" pnpm pnpm-lock.yaml > /dev/null 2>&1; then
-    fail "pnpm: lockfile.sh ran with a committed $file"
+  log="$work/config-$setup.log"
+  if GITHUB_OUTPUT=/dev/null "$script" pnpm pnpm-lock.yaml > "$log" 2>&1; then
+    fail "pnpm: expected rejection of $setup"
   fi
-  [ ! -e hook-ran ] || fail "pnpm: the hook in $file ran"
+  grep -Eq 'inneholder en pnpmfile|konfigurerer pnpm-hooks|packageManager må angi' "$log" || fail "pnpm: configuration guard missed $setup"
 done
+
+# Corepack accepts an exact release with an optional integrity hash. Both
+# supported manifest fields use the same validation.
+mkdir "$work/manager-pin"
+cd "$work/manager-pin"
+node -e 'const version = "11.3.0+sha512." + "a".repeat(128); console.log(JSON.stringify({packageManager: "pnpm@" + version, devEngines: {packageManager: {name: "pnpm", version}}}))' > package.json
+ruby "${script%/*}/check-pnpm-config.rb" || fail "pnpm: exact manager pin with integrity was rejected"
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures failure(s)"

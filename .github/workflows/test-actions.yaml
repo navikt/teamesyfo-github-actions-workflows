@@ -31,6 +31,9 @@ jobs:
       - name: Test dependabot-automerge
         run: node --test actions/dependabot-automerge/automerge.test.js actions/dependabot-automerge/copilot-fix/package-json.test.js
 
+      - name: Test the package update workflow
+        run: ruby .github/scripts/test-copilot-fix-workflow.rb
+
       - name: Test gradle-constraint-check
         run: node --test actions/gradle-constraint-check/constraint-check.test.js
 

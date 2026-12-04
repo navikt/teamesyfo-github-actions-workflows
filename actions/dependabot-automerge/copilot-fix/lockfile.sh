@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Updates the lockfile after the agent in dependabot-copilot-fix changed
+# Prepares the lockfile before dependabot-copilot-fix pushes a change to
 # package.json. Runs in a checkout of the validated commit where only
 # package.json differs, so no other file from the agent can affect the package
 # manager. Installs nothing and runs no scripts or pnpm hooks. Refuses a pnpm
@@ -17,6 +17,13 @@ case "$tool:$lockfile" in
   *) echo "::error::Ukjent verktøy eller lockfil: $tool $lockfile"; exit 1 ;;
 esac
 
+for file in package.json "$lockfile"; do
+  if [ ! -f "$file" ] || [ -L "$file" ] || ! git ls-files --error-unmatch -- "$file" >/dev/null; then
+    echo "::error::$file må være en vanlig, versjonert fil."
+    exit 1
+  fi
+done
+manifest=$(git hash-object --no-filters package.json)
 before=$(git status --porcelain --untracked-files=all)
 if [ "$before" != " M package.json" ]; then
   echo "::error::Arbeidskatalogen skal bare ha endringen i package.json:"
@@ -24,25 +31,20 @@ if [ "$before" != " M package.json" ]; then
   exit 1
 fi
 
-if [ "$tool" = pnpm ]; then
-  hooks=$(ls -a | grep -E '^\.?pnpmfile\.(c|m)?js$' || true)
-  config=$(grep -sElE '^[[:space:]]*"?(pnpmfile|global-?pnpmfile|configDependencies|config-dependencies)"?[[:space:]]*[:=]' \
-    pnpm-workspace.yaml .npmrc || true)
-  if [ -n "$hooks$config" ]; then
-    echo "::error::Repoet har pnpm-hooks eller configDependencies (${hooks}${config:+ $config}). Workflowen oppdaterer ikke lockfila."
-    exit 1
-  fi
-fi
-
 case "$tool" in
   # pnpm uses frozen-lockfile in CI, so turn it off explicitly.
   pnpm)
-    corepack enable
-    pnpm install --lockfile-only --ignore-scripts --ignore-pnpmfile --no-frozen-lockfile
+    ruby "$(dirname "$0")/check-pnpm-config.rb"
+    COREPACK_ENV_FILE=0 COREPACK_ENABLE_UNSAFE_CUSTOM_URLS=0 COREPACK_DEFAULT_TO_LATEST=0 \
+      corepack pnpm install --lockfile-only --ignore-scripts --ignore-pnpmfile --no-frozen-lockfile
     ;;
-  npm) npm install --package-lock-only --ignore-scripts --no-audit --no-fund ;;
+  npm) npm install --package-lock=true --package-lock-only --ignore-scripts --no-audit --no-fund ;;
 esac
 
+if [ ! -f "$lockfile" ] || [ -L "$lockfile" ] || [ "$(git hash-object --no-filters package.json)" != "$manifest" ]; then
+  echo "::error::$tool endret package.json eller erstattet lockfila."
+  exit 1
+fi
 after=$(git status --porcelain --untracked-files=all)
 case "$after" in
   " M package.json") changed=false ;;
