@@ -42,10 +42,32 @@ outputs:
   review_id:
     description: The newest Copilot review of the same update, as context. Empty when there is none.
     value: ${{ steps.select.outputs.review_id }}
+  source_sha:
+    description: >-
+      The commit of this repository that the action runs from. The shared
+      workflow checks out the package.json check from the same commit. Empty
+      when the action is not pinned to a full commit SHA.
+    value: ${{ steps.source.outputs.sha }}
 
 runs:
   using: "composite"
   steps:
+    # The runner unpacks a remote action in _actions/<owner>/<repo>/<ref>/<path>.
+    - name: Find the commit of this action
+      id: source
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        root=${ACTION_PATH%/actions/dependabot-automerge/copilot-fix}
+        ref=${root##*/}
+        repo=${root%/*}
+        if [[ "$repo" == */_actions/navikt/teamesyfo-github-actions-workflows && "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "sha=$ref" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::Actionen er ikke pinnet til en full commit-SHA. Agenten kan da ikke endre package.json."
+        fi
     - name: Select a Dependabot PR
       id: select
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0

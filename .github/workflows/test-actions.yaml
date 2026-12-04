@@ -29,7 +29,7 @@ jobs:
           node-version: 24
 
       - name: Test dependabot-automerge
-        run: node --test actions/dependabot-automerge/automerge.test.js
+        run: node --test actions/dependabot-automerge/automerge.test.js actions/dependabot-automerge/copilot-fix/package-json.test.js
 
       - name: Test gradle-constraint-check
         run: node --test actions/gradle-constraint-check/constraint-check.test.js
