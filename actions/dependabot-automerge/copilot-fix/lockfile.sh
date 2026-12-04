@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Prepares the lockfile before dependabot-copilot-fix pushes a change to
-# package.json. Runs in a checkout of the validated commit where only
-# package.json differs, so no other file from the agent can affect the package
-# manager. Installs nothing and runs no scripts or pnpm hooks. Refuses a pnpm
-# repository with hooks or config dependencies, because pnpm would run their
-# code. Writes changed=true|false to GITHUB_OUTPUT.
+# package.json. Runs in a trusted worktree where only the validated manifest
+# differs from the index. Installs nothing and runs no scripts or pnpm hooks.
+# Refuses a pnpm repository with hooks or config dependencies, because pnpm
+# would run their code. Writes changed=true|false to GITHUB_OUTPUT.
 # See docs/dependabot-copilot-fix.md.
 #
 # lockfile.sh <pnpm|npm> <pnpm-lock.yaml|package-lock.json>
