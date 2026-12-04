@@ -305,16 +305,18 @@ jobs:
           else
             gh pr comment "$NUMBER" --repo "$REPO" --body-file - <<EOF
           $MARKER
-          $HEAD_MARKER
           Copilot-fix kjørte, men publiserte ingen analyse. Se kjøringen: $RUN_URL
 
           Har PR-en etiketten copilot-fix, blir den ikke tatt igjen automatisk. Fjern etiketten for å prøve på nytt.
+
+          $HEAD_MARKER
           EOF
           fi
           # Ny sjekk rett før merkingen. Et kort vindu mellom oppslaget og
           # merkingen gjenstår.
           head_is_known || exit 0
           gh pr edit "$NUMBER" --repo "$REPO" --add-label copilot-fix
+          echo "labelled=true" >> "$GITHUB_OUTPUT"
       - name: Gi CI-instruks
         # Prøves igjen ved en ny kjøring av feilede jobber. Markøren hindrer en
         # ny kommentar for samme push.
@@ -353,9 +355,9 @@ jobs:
           CI starter ikke automatisk etter denne endringen. $start_ci Automerge slår ikke sammen PR-en etter denne endringen. Et menneske må godkjenne den.
           EOT
       # Starter velgeren igjen, så neste PR i køen ikke venter på neste halvtime.
-      # Bare én kjøring går om gangen, og etiketten hindrer at samme PR tas igjen.
+      # Bare når etiketten ble satt. Etiketten hindrer at samme PR tas igjen.
       - name: Start neste PR i køen
-        if: ${{ !cancelled() && steps.label.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.label.outputs.labelled == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}

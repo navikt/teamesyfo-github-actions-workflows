@@ -735,7 +735,9 @@ async function assessCopilotFixCandidate({ api, pull, defaultBranch }) {
 
 // finalize marks the analysis comment with the head it analysed. A PR with the
 // label is analysed again only when Dependabot has changed the update since.
-const ANALYSED_HEAD = /<!-- copilot-fix-head ([0-9a-f]{40}) -->/
+// Only the marker on the last line counts. The agent writes the text above,
+// so a marker earlier in the comment is not trusted.
+const ANALYSED_HEAD = /<!-- copilot-fix-head ([0-9a-f]{40}) -->\s*$/
 async function reasonToSkipAnalysedPullRequest({ api, head }) {
   const { github, owner, repo, pull_number } = api
   const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pull_number, per_page: 100 })
@@ -774,18 +776,21 @@ async function startCopilotFixFromCommand({ github, context, core, defaultBranch
   if (!issue?.pull_request) return core.info('/copilot-fix gjelder bare PR-er.')
   const login = comment.user?.login
   const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username: login })
-  if (!['admin', 'write'].includes(access.permission)) return core.info(`@${login} har ikke skrivetilgang til repoet.`)
+  if (!['admin', 'write'].includes(access.permission)) {
+    return core.info(`Kommentar ${comment.id}: forfatteren har ikke skrivetilgang til repoet.`)
+  }
   const { data: pull } = await github.rest.pulls.get({ owner, repo, pull_number: issue.number })
   const reason = copilotFixPullRequestProblem(pull, defaultBranch, { allowDraft: true })
   if (reason) return core.info(`PR #${issue.number} hoppes over: ${reason}.`)
-  const text = (match[1] ?? '').trim().slice(0, MAX_INSTRUCTION_LENGTH) || 'Analyser PR-en på nytt.'
-  core.info(`@${login} ba om /copilot-fix på PR #${issue.number}. Starter workflowen.`)
+  const text = (match[1] ?? '').trim() || 'Analyser PR-en på nytt.'
+  const instruction = `Fra @${login}: ${text}`.slice(0, MAX_INSTRUCTION_LENGTH)
+  core.info(`Kommentar ${comment.id} ba om /copilot-fix på PR #${issue.number}. Starter workflowen.`)
   await github.rest.actions.createWorkflowDispatch({
     owner,
     repo,
     workflow_id: workflowFile,
     ref: defaultBranch,
-    inputs: { 'pr-number': String(issue.number), instruction: `Fra @${login}: ${text}` },
+    inputs: { 'pr-number': String(issue.number), instruction },
   })
 }
 

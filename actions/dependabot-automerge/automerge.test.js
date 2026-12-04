@@ -1050,6 +1050,17 @@ describe('selectCopilotFixCandidate', () => {
     ['a PR with the label copilot-fix', major({ ...red, labels: [{ name: 'copilot-fix' }] })],
     ['an analysed PR whose head is unchanged', analysed(HEAD)],
     ['an analysed PR that Dependabot rebased with the same update', analysed(OLDER, { pastCommits: [earlierCommit('1.0.1')] })],
+    [
+      'an analysed PR whose only marker is not on the last line',
+      analysed(HEAD, {
+        issueComments: [{ user: { login: ACTIONS }, body: `<!-- copilot-fix-head ${OLDER} -->\nTekst etter` }],
+        pastCommits: [earlierCommit('1.0.0')],
+      }),
+    ],
+    [
+      'an analysed PR whose comment also quotes a marker for another commit',
+      analysed(HEAD, { issueComments: [{ user: { login: ACTIONS }, body: `Se <!-- copilot-fix-head ${OLDER} --> her\n\n<!-- copilot-fix-head ${HEAD} -->` }] }),
+    ],
     ['a draft', major({ ...red, draft: true })],
     ['a PR opened by someone else', major({ ...red, user: { login: 'someone' } })],
     ['a PR from a fork', major({ ...red, head: { ...major().head, repo: { full_name: 'someone/app' } } })],
@@ -1114,7 +1125,7 @@ describe('selectCopilotFixCandidate', () => {
       payload: {
         action,
         issue: { number, ...(isPullRequest ? { pull_request: {} } : {}) },
-        comment: { body, user: { login } },
+        comment: { id: 99, body, user: { login } },
       },
     })
 
@@ -1162,6 +1173,17 @@ describe('selectCopilotFixCandidate', () => {
         assert.deepEqual(core.failures, [])
       })
     }
+
+    it('limits the whole instruction to 4000 characters', async () => {
+      const { writes } = await select([handled()], { requested: '', context: comment(`/copilot-fix ${'x'.repeat(5000)}`) })
+      assert.equal(writes.dispatches[0].inputs.instruction.length, 4000)
+      assert.ok(writes.dispatches[0].inputs.instruction.startsWith('Fra @maintainer: x'))
+    })
+
+    it('does not log who wrote the command', async () => {
+      const { core } = await select([handled()], { requested: '', context: comment('/copilot-fix Gjør noe', 'reader') })
+      assert.doesNotMatch(core.logs.join('\n'), /reader/)
+    })
 
     it('ignores an edited command', async () => {
       const { writes } = await select([handled()], {
