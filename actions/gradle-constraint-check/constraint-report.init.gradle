@@ -1,0 +1,106 @@
+// Writes the versions Gradle selects for the checked modules, and the
+// constraints the build declares for them, to one JSON file per project.
+// With CONSTRAINT_CHECK_REMOVE=<group:name> it first removes the constraints
+// on that one module, so the run shows what Gradle selects without them while
+// the other constraints stay in place.
+// See docs/gradle-constraint-check.md.
+
+import groovy.json.JsonOutput
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.artifacts.result.ResolvedComponentResult
+import org.gradle.api.artifacts.result.UnresolvedDependencyResult
+
+def splitList = { String value -> (value ?: '').split(/[\s,]+/).findAll { it } as LinkedHashSet }
+def modules = splitList(System.getenv('CONSTRAINT_CHECK_MODULES'))
+def configurationNames = splitList(System.getenv('CONSTRAINT_CHECK_CONFIGURATIONS'))
+def outputPath = System.getenv('CONSTRAINT_CHECK_OUTPUT_DIR')
+def removedModule = System.getenv('CONSTRAINT_CHECK_REMOVE') ?: null
+
+if (modules.isEmpty() || configurationNames.isEmpty() || !outputPath) {
+    throw new GradleException('CONSTRAINT_CHECK_MODULES, CONSTRAINT_CHECK_CONFIGURATIONS and CONSTRAINT_CHECK_OUTPUT_DIR must be set.')
+}
+if (removedModule != null && !modules.contains(removedModule)) {
+    throw new GradleException("CONSTRAINT_CHECK_REMOVE must be one of CONSTRAINT_CHECK_MODULES, not ${removedModule}.")
+}
+
+def moduleKey = { group, name -> "${group}:${name}".toString() }
+
+def versionOf = { constraint ->
+    def version = constraint.versionConstraint
+    version.strictVersion ?: version.requiredVersion ?: version.preferredVersion ?: ''
+}
+
+if (removedModule != null) {
+    // When the task graph is ready, so constraints that build scripts and
+    // plugins add in afterEvaluate or projectsEvaluated are removed too. The
+    // report records any constraint that is still there, and the comparison
+    // then counts the result as incomplete.
+    gradle.taskGraph.whenReady {
+        gradle.rootProject.allprojects { project ->
+            project.configurations.each { configuration ->
+                def checked = configuration.dependencyConstraints.findAll { moduleKey(it.group, it.name) == removedModule }
+                if (!checked.isEmpty()) {
+                    configuration.dependencyConstraints.removeAll(checked)
+                }
+            }
+        }
+    }
+}
+
+gradle.allprojects { project ->
+    project.tasks.register('constraintCheckReport') { task ->
+        task.group = 'help'
+        task.description = 'Reports the versions Gradle selects for the checked modules.'
+        task.notCompatibleWithConfigurationCache('Resolves configurations when it runs.')
+        task.doLast {
+            def report = [project: project.path, removed: removedModule, configurations: [:]]
+            configurationNames.each { configurationName ->
+                def configuration = project.configurations.findByName(configurationName)
+                if (configuration == null || !configuration.canBeResolved) return
+
+                def result = configuration.incoming.resolutionResult
+                def selected = [:]
+                result.allComponents.each { ResolvedComponentResult component ->
+                    def id = component.id
+                    if (id instanceof ModuleComponentIdentifier) {
+                        def key = moduleKey(id.group, id.module)
+                        if (modules.contains(key)) selected[key] = id.version
+                    }
+                }
+                def unresolved = result.allDependencies
+                    .findAll { it instanceof UnresolvedDependencyResult }
+                    .collect { it.attempted.displayName }
+                    .unique()
+                    .sort()
+
+                // Read after resolution, so constraints added while resolving count too.
+                def constraints = []
+                configuration.hierarchy.each { declaring ->
+                    declaring.dependencyConstraints.each { constraint ->
+                        def key = moduleKey(constraint.group, constraint.name)
+                        if (modules.contains(key)) {
+                            constraints << [
+                                module       : key,
+                                configuration: declaring.name,
+                                version      : versionOf(constraint),
+                                reason       : constraint.reason,
+                            ]
+                        }
+                    }
+                }
+
+                report.configurations[configurationName] = [
+                    selected   : selected,
+                    constraints: constraints,
+                    unresolved : unresolved,
+                ]
+            }
+
+            def outputDir = new File(outputPath)
+            outputDir.mkdirs()
+            // URL encoding keeps file names unique, also for a subproject named root.
+            def fileName = URLEncoder.encode(project.path, 'UTF-8') + '.json'
+            new File(outputDir, fileName).text = JsonOutput.prettyPrint(JsonOutput.toJson(report))
+        }
+    }
+}

@@ -1,0 +1,71 @@
+name: "Gradle constraint check"
+description: >-
+  Resolves the Gradle classpaths with and without the constraints on the
+  checked modules, and reports the constraints that no longer change which
+  version Gradle selects. Never fails because a constraint can be removed.
+  Runs the consumer's Gradle build, so give the job only read permissions and
+  update the issue in a separate job with ./report.
+  See docs/gradle-constraint-check.md.
+
+inputs:
+  modules:
+    description: "Modules (group:name) whose constraints are checked, separated by spaces, commas or newlines."
+    required: false
+    default: "at.yawk.lz4:lz4-java org.lz4:lz4-java org.xerial.snappy:snappy-java"
+  configurations:
+    description: "Resolvable configurations that must select the same version without the constraint."
+    required: false
+    default: "runtimeClasspath testRuntimeClasspath"
+  java-version:
+    description: "Java version for actions/setup-java."
+    required: false
+    default: "21"
+
+outputs:
+  removable:
+    description: "Number of modules whose constraints can be considered removed."
+    value: ${{ steps.check.outputs.removable }}
+  findings:
+    description: "JSON object with complete (false if a configuration could not be resolved without a constraint) and findings, one entry per checked module that has a constraint."
+    value: ${{ steps.check.outputs.findings }}
+
+runs:
+  using: "composite"
+  steps:
+    - uses: navikt/teamesyfo-github-actions-workflows/actions/gradle-cached@main
+      with:
+        java-version: ${{ inputs.java-version }}
+
+    - name: Resolve with and without constraints
+      id: check
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        CONSTRAINT_CHECK_MODULES: ${{ inputs.modules }}
+        CONSTRAINT_CHECK_CONFIGURATIONS: ${{ inputs.configurations }}
+        CONSTRAINT_CHECK_FINDINGS: ${{ runner.temp }}/gradle-constraint-check-findings.json
+        ORG_GRADLE_PROJECT_githubUser: x-access-token
+        ORG_GRADLE_PROJECT_githubPassword: ${{ github.token }}
+      run: |
+        "$ACTION_PATH/check.sh"
+        {
+          echo "removable=$(jq '[.findings[] | select(.removable)] | length' "$CONSTRAINT_CHECK_FINDINGS")"
+          echo "findings=$(jq -c . "$CONSTRAINT_CHECK_FINDINGS")"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Write job summary
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        FINDINGS_FILE: ${{ runner.temp }}/gradle-constraint-check-findings.json
+        CONFIGURATIONS: ${{ inputs.configurations }}
+        MODULES: ${{ inputs.modules }}
+      with:
+        script: |
+          const check = require(`${process.env.ACTION_PATH}/constraint-check.js`)
+          await check.summarize({
+            core,
+            findingsFile: process.env.FINDINGS_FILE,
+            configurations: process.env.CONFIGURATIONS,
+            modules: process.env.MODULES,
+          })

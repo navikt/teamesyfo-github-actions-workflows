@@ -30,3 +30,46 @@ jobs:
 
       - name: Test dependabot-automerge
         run: node --test actions/dependabot-automerge/automerge.test.js
+
+      - name: Test gradle-constraint-check
+        run: node --test actions/gradle-constraint-check/constraint-check.test.js
+
+  gradle-constraint-check:
+    name: Gradle constraint check fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          gradle-version: "9.9.3"
+
+      - name: Run the check on the fixture
+        env:
+          GRADLE_COMMAND: gradle
+          GRADLE_PROJECT_DIR: actions/gradle-constraint-check/test-fixture
+          CONSTRAINT_CHECK_FINDINGS: ${{ runner.temp }}/gradle-constraint-check-findings.json
+          CONSTRAINT_CHECK_MODULES: "at.yawk.lz4:lz4-java org.lz4:lz4-java org.xerial.snappy:snappy-java com.example:a com.example:b com.example:c"
+          CONSTRAINT_CHECK_CONFIGURATIONS: "runtimeClasspath testRuntimeClasspath"
+        run: |
+          actions/gradle-constraint-check/check.sh
+          # The LZ4 floor in :root has no effect. The Snappy floor in the root
+          # project raises the version. In :interacting, the floor on b is
+          # needed while the floor on a is in place. In :late, the floor on c
+          # is added after evaluation and is still needed.
+          actual="$(jq -c '{complete, findings: [.findings[] | {module, removable, declaredIn}]}' "$CONSTRAINT_CHECK_FINDINGS")"
+          expected='{"complete":true,"findings":[{"module":"at.yawk.lz4:lz4-java","removable":true,"declaredIn":[":root implementation"]},{"module":"com.example:a","removable":false,"declaredIn":[":interacting implementation"]},{"module":"com.example:b","removable":false,"declaredIn":[":interacting implementation"]},{"module":"com.example:c","removable":false,"declaredIn":[":late implementation"]},{"module":"org.xerial.snappy:snappy-java","removable":false,"declaredIn":["implementation"]}]}'
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::Expected $expected, got $actual"
+            exit 1
+          fi

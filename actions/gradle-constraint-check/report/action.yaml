@@ -1,0 +1,39 @@
+name: "Gradle constraint check report"
+description: >-
+  Creates, updates or closes the issue 'Gradle-constraints som kan fjernes'
+  from the findings of ../ (the check action). Needs issues: write. Never
+  checks out or runs code from the repository.
+  See docs/gradle-constraint-check.md.
+
+inputs:
+  findings:
+    description: "The findings output of the check action."
+    required: true
+  configurations:
+    description: "The configurations the check action checked."
+    required: true
+  modules:
+    description: "The modules the check action checked. Findings for other modules are rejected."
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Update the issue
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        FINDINGS: ${{ inputs.findings }}
+        CONFIGURATIONS: ${{ inputs.configurations }}
+        MODULES: ${{ inputs.modules }}
+      with:
+        script: |
+          const check = require(`${process.env.ACTION_PATH}/../constraint-check.js`)
+          await check.report({
+            github,
+            context,
+            core,
+            findings: process.env.FINDINGS,
+            configurations: process.env.CONFIGURATIONS,
+            modules: process.env.MODULES,
+          })

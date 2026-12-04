@@ -1,0 +1,81 @@
+name: Gradle constraint check
+
+# Reusable workflow that reports Gradle constraints which no longer change the
+# version Gradle selects, for example a security floor on LZ4 or Snappy that
+# Kafka has passed. It keeps one issue up to date on the default branch and
+# never touches pull requests, the merge queue or deploys.
+# See docs/gradle-constraint-check.md.
+#
+# Call it on a schedule, and optionally with workflow_dispatch, from the default
+# branch. Other events and branches skip both jobs. Grant these permissions:
+#   contents: read, issues: write, packages: read
+# The job that runs Gradle gets only contents: read and packages: read. The
+# job that updates the issue gets only issues: write and runs no Gradle.
+
+on:
+  workflow_call:
+    inputs:
+      modules:
+        description: "Modules (group:name) whose constraints are checked, separated by spaces, commas or newlines."
+        required: false
+        type: string
+        default: "at.yawk.lz4:lz4-java org.lz4:lz4-java org.xerial.snappy:snappy-java"
+      configurations:
+        description: "Resolvable configurations that must select the same version without the constraint."
+        required: false
+        type: string
+        default: "runtimeClasspath testRuntimeClasspath"
+      java-version:
+        description: "Java version for actions/setup-java."
+        required: false
+        type: string
+        default: "21"
+
+permissions: {}
+
+jobs:
+  check:
+    name: Check Gradle constraints
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Only a scheduled run, or a manual run on the default branch.
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    # Runs the caller's Gradle build, so it only gets read access.
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      findings: ${{ steps.check.outputs.findings }}
+    steps:
+      - uses: navikt/teamesyfo-github-actions-workflows/actions/gradle-constraint-check@main
+        id: check
+        with:
+          modules: ${{ inputs.modules }}
+          configurations: ${{ inputs.configurations }}
+          java-version: ${{ inputs.java-version }}
+
+  report:
+    name: Update issue
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # The same trigger rule as check. A scheduled and a manual run must not
+    # both create the issue, and the report rejects the result of a run that
+    # is older than the last one that wrote the issue.
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    concurrency:
+      group: teamesyfo-gradle-constraint-check
+      cancel-in-progress: false
+    # Does not check out or run the caller's code.
+    permissions:
+      issues: write
+    steps:
+      - uses: navikt/teamesyfo-github-actions-workflows/actions/gradle-constraint-check/report@main
+        with:
+          findings: ${{ needs.check.outputs.findings }}
+          configurations: ${{ inputs.configurations }}
+          modules: ${{ inputs.modules }}

@@ -10,6 +10,7 @@ Dette repoet samler reusable workflows og composite actions for Team eSyfo sine 
 | `.github/workflows/jar-app.yaml`              | JVM-workflow for `shadowJar`-baserte apper i GCP.                                                                             | [docs/jvm-app.md](docs/jvm-app.md)                           |
 | `.github/workflows/gradle-dependency-submission.yaml` | Sender Gradle-avhengighetsgrafen for `runtimeClasspath` til GitHub, slik at Dependabot varsler om sårbare Maven-biblioteker. For repoer som ikke bruker `jar-app.yaml`. | [docs/gradle-dependency-submission.md](docs/gradle-dependency-submission.md) |
 | `.github/workflows/dependabot-automerge-v2.yaml` | Godkjenner patch- og minor-oppdateringer fra Dependabot og actions som flyttes til en ny commit, etter tidsplan, og legger dem i merge queue. Ber Copilot om review av resten, for eksempel major-oppdateringer. Reviewen kan slås av med `copilot-review: false` i repoer som bruker `dependabot-copilot-fix`. Nøkkelen til GitHub-appen ligger i et miljø som bare default-branchen får bruke. | [docs/dependabot-automerge.md](docs/dependabot-automerge.md) |
+| `.github/workflows/gradle-constraint-check.yaml` | Opt-in. Finner Gradle-constraints, for eksempel sikkerhetsgulv for LZ4 og Snappy, som ikke lenger endrer hvilken versjon Gradle velger, og holder ett issue oppdatert. | [docs/gradle-constraint-check.md](docs/gradle-constraint-check.md) |
 | `.github/workflows/next-app.yaml`             | **Legacy!** Next.js-workflow med `npm`, `actions/npm-cached` og `actions/next-to-docker`. **New apps shall not use npm!**     | [docs/next-app.md](docs/next-app.md)                         |
 | `.github/workflows/boot-jar-app.yaml`         | **Legacy!** JVM-workflow for `bootJar`-baserte apper i GCP.                                                                   | [docs/jvm-app.md](docs/jvm-app.md)                           |
 
@@ -21,6 +22,8 @@ Dette repoet samler reusable workflows og composite actions for Team eSyfo sine 
 | `actions/jar-to-docker`      | Bygger `shadowJar` og bygger Docker-image.                                                                    |
 | `actions/setup-pnpm`         | Setter opp Node.js, `pnpm` og installerer avhengigheter med cache.                                            |
 | `actions/gradle-cached`      | Setter opp Java og Gradle, validerer wrapper og bruker Gradle-cache.                                          |
+| `actions/gradle-constraint-check` | Motoren i `gradle-constraint-check.yaml`. Løser Gradle-classpath med og uten de sjekkede constraintene. Brukes gjennom workflowen, ikke direkte. |
+| `actions/gradle-constraint-check/report` | Oppdaterer issuet fra `gradle-constraint-check.yaml`. Brukes gjennom workflowen, ikke direkte. |
 | `actions/playwright-e2e`     | Installerer Playwright-browsere, kjører E2E-tester og laster opp rapport.                                     |
 | `actions/dependabot-automerge` | Motoren i `dependabot-automerge-v2.yaml`. Brukes gjennom workflowen, ikke direkte.                          |
 | `actions/dependabot-automerge/review` | Ber Copilot om review av Dependabot-PR-er som v2 ikke merger selv. Brukes gjennom workflowen, ikke direkte. |
@@ -36,6 +39,7 @@ Dette repoet samler reusable workflows og composite actions for Team eSyfo sine 
 - [docs/gradle-dependency-submission.md](docs/gradle-dependency-submission.md) — oppsett for `gradle-dependency-submission.yaml`
 - [docs/dependabot-automerge.md](docs/dependabot-automerge.md) — oppsett for `dependabot-automerge-v2.yaml` og migrering fra v1
 - [docs/dependabot-copilot-fix.md](docs/dependabot-copilot-fix.md) — pilot der Copilot retter Dependabot-PR-er som v2 overlater til et menneske
+- [docs/gradle-constraint-check.md](docs/gradle-constraint-check.md) — oppsett for `gradle-constraint-check.yaml`
 
 ## Versjoner
 
