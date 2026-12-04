@@ -271,8 +271,15 @@ module SharedFiles
     blob["content"].to_s.unpack1("m").force_encoding(Encoding::UTF_8)
   end
 
+  # Escapes a value for a query parameter.
   def escape(ref)
     URI.encode_www_form_component(ref)
+  end
+
+  # Escapes a branch name for a URL path. Slashes stay, because they separate
+  # the parts of the ref in GitHub's ref and compare paths.
+  def escape_path(ref)
+    escape(ref).gsub("%2F", "/")
   end
 
   # Reads the files that the checks need from the default branch. A manifest
@@ -284,7 +291,7 @@ module SharedFiles
     raise Error, "repoet er arkivert; fjern det fra #{MANIFEST}" if info["archived"]
 
     branch = info.fetch("default_branch")
-    ref = github.get("#{repo}/git/ref/heads/#{escape(branch)}")
+    ref = github.get("#{repo}/git/ref/heads/#{escape_path(branch)}")
     sha = hash_dig(ref, "object", "sha") or raise Error, "fant ikke default-branchen"
     tree = github.get("#{repo}/git/trees/#{sha}?recursive=1")
     raise Error, "fant ikke default-branchen" unless tree
@@ -326,6 +333,7 @@ module SharedFiles
       repo = "/repos/#{OWNER}/#{name}"
       snapshot = SharedFiles.fetch_snapshot(@github, name)
       return "à jour" unless SharedFiles.managed_file_violation(snapshot.files, template: @template)
+      raise Error, "default-branchen heter #{ROLLOUT_BRANCH}, så utrullingen kan ikke brukes" if snapshot.branch == ROLLOUT_BRANCH
 
       pulls = open_pulls(repo)
       # A commit on the branch would change every pull request from it.
@@ -351,7 +359,12 @@ module SharedFiles
       end
       raise Error, "en PR fra #{ROLLOUT_BRANCH} ble åpnet, så branchen er ikke endret. Rydd opp manuelt." if open_pulls(repo).any?
       require_default_branch(repo, snapshot.branch)
+      require_only_managed_file(repo, snapshot.branch, commit)
       if existing
+        current_tip = SharedFiles.hash_dig(@github.get("#{repo}/git/ref/heads/#{ROLLOUT_BRANCH}"), "object", "sha")
+        unless current_tip == existing.fetch("object").fetch("sha")
+          raise Error, "branchen #{ROLLOUT_BRANCH} endret seg, så den er ikke flyttet. Sjekk branchen manuelt."
+        end
         move_branch(repo, commit)
       else
         @github.write("POST", "#{repo}/git/refs", "ref" => "refs/heads/#{ROLLOUT_BRANCH}", "sha" => commit)
@@ -361,6 +374,7 @@ module SharedFiles
         raise Error, "branchen #{ROLLOUT_BRANCH} eller PR-ene fra den endret seg etter at branchen ble skrevet, så ingen PR er åpnet. Sjekk branchen manuelt."
       end
       require_default_branch(repo, snapshot.branch)
+      require_only_managed_file(repo, snapshot.branch, commit)
       created = @github.write("POST", "#{repo}/pulls",
                               "title" => title, "head" => ROLLOUT_BRANCH, "base" => snapshot.branch, "body" => body)
       # GitHub opens the pull request from the branch, not from a commit. If
@@ -389,7 +403,7 @@ module SharedFiles
     def update_pull(repo, name, pull, base, apply)
       head = SharedFiles.hash_dig(pull, "head", "sha").to_s
       owned = owned_pull?(pull, name, base) &&
-              only_managed_file?(@github.get("#{repo}/compare/#{SharedFiles.escape(base)}...#{head}"))
+              only_managed_file?(@github.get("#{repo}/compare/#{SharedFiles.escape_path(base)}...#{head}"))
       raise Error, "den åpne PR-en fra #{ROLLOUT_BRANCH} er ikke utrullingens. Rydd opp manuelt." unless owned
 
       tree = @github.get("#{repo}/git/trees/#{head}?recursive=1")
@@ -425,6 +439,15 @@ module SharedFiles
       raise Error, "default-branchen ble byttet under kjøringen. Sjekk repoet og kjør på nytt." unless current == branch
     end
 
+    # The pull request's change is the diff from the merge base with the
+    # current default branch, which can differ from the commit the rollout
+    # checked when the default branch was reset.
+    def require_only_managed_file(repo, base, commit)
+      return if only_managed_file?(@github.get("#{repo}/compare/#{SharedFiles.escape_path(base)}...#{commit}"))
+
+      raise Error, "endringen mot default-branchen er mer enn #{TARGET}, så ingen PR er åpnet eller endret. Sjekk repoet manuelt."
+    end
+
     def open_pulls(repo)
       Array(@github.get("#{repo}/pulls?state=open&head=#{OWNER}:#{SharedFiles.escape(ROLLOUT_BRANCH)}"))
     end
@@ -441,7 +464,8 @@ module SharedFiles
       pulls = open_pulls(repo)
       pulls.length == 1 && pulls.first["number"] == number && owned_pull?(pulls.first, name, base) &&
         SharedFiles.hash_dig(pulls.first, "head", "sha") == head &&
-        SharedFiles.hash_dig(@github.get(repo), "default_branch") == base
+        SharedFiles.hash_dig(@github.get(repo), "default_branch") == base &&
+        only_managed_file?(@github.get("#{repo}/compare/#{SharedFiles.escape_path(base)}...#{head}"))
     end
 
     # GitHub lists at most 300 files in a comparison, so a longer list is

@@ -529,6 +529,33 @@ class SharedFilesRolloutTest < Minitest::Test
     end
   end
 
+  def test_a_leftover_branch_that_changes_is_never_moved
+    github = repository("# Old\n", branch: "old1", compare: compare(ahead_by: 0))
+    github.after_write { |_method, path| github.refs[BRANCH] = "abc123" if path.end_with?("/git/commits") }
+    error = assert_raises(SharedFiles::Error) { rollout(github) }
+    assert_match(/er ikke flyttet/, error.message)
+    refute_includes calls(github).map(&:first), "PATCH"
+  end
+
+  def test_a_reset_of_the_default_branch_stops_the_rollout
+    github = repository("# Old\n")
+    github.after_write do |_method, path|
+      github.responses["#{REPO}/compare/main...new2"] = compare(files: [TARGET, "x"]) if path.end_with?("/git/commits")
+    end
+    error = assert_raises(SharedFiles::Error) { rollout(github) }
+    assert_match(/mer enn/, error.message)
+    assert_equal [%w[POST /git/trees], %w[POST /git/commits]], calls(github)
+  end
+
+  def test_a_default_branch_with_the_rollout_branch_name_is_never_written
+    github = repository("# Old\n")
+    github.responses[REPO]["default_branch"] = BRANCH
+    github.refs[BRANCH] = "abc123"
+    error = assert_raises(SharedFiles::Error) { rollout(github) }
+    assert_match(/default-branchen heter/, error.message)
+    assert_empty github.writes
+  end
+
   def test_a_branch_shared_by_several_pull_requests_is_never_changed
     github = repository("# Old\n", pull: pull, pull_content: "# Older\n")
     github.responses[PULLS] = [pull, pull(user: "someone", number: 8)]
