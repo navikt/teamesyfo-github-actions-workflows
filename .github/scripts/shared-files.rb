@@ -45,6 +45,13 @@ module SharedFiles
 
   module_function
 
+  # Quotes a value from a repository as inline code. Control characters and
+  # backticks are escaped, so a value cannot add lines or Markdown to the
+  # report.
+  def code(value)
+    "`#{value.to_s.gsub(/[[:cntrl:]`\\]/) { |char| format('\\u%04x', char.ord) }}`"
+  end
+
   def wanted?(path)
     DEPENDABOT_PATHS.include?(path) || BIOME_PATHS.include?(path) || path == TARGET || INSTRUCTIONS.match?(path)
   end
@@ -75,12 +82,12 @@ module SharedFiles
     updates.select { |update| update.is_a?(Hash) && update["package-ecosystem"] == "npm" }
            .reject { |update| ignores_types_node_major?(update) }
            .map do |update|
-      directories = Array(update["directories"] || update["directory"]).map { |dir| "`#{dir}`" }.join(", ")
+      directories = Array(update["directories"] || update["directory"]).map { |dir| code(dir) }.join(", ")
       Violation.new("dependabot-types-node",
-                    "`#{path}`: npm-oppdateringen for #{directories} ignorerer ikke major-versjoner av `#{TYPES_NODE}`.")
+                    "#{code(path)}: npm-oppdateringen for #{directories} ignorerer ikke major-versjoner av #{code(TYPES_NODE)}.")
     end
   rescue Psych::Exception
-    [Violation.new("dependabot-types-node", "`#{path}` kan ikke leses som YAML.")]
+    [Violation.new("dependabot-types-node", "#{code(path)} kan ikke leses som YAML.")]
   end
 
   def ignores_types_node_major?(update)
@@ -101,9 +108,9 @@ module SharedFiles
     return [] if includes.is_a?(Array) && (includes & MARKDOWN_EXCLUDES).any?
 
     [Violation.new("biome-markdown",
-                   "`#{path}`: `files.includes` mangler `!**/*.md`, så Biome kan ødelegge globber i Markdown-frontmatter.")]
+                   "#{code(path)}: `files.includes` mangler `!**/*.md`, så Biome kan ødelegge globber i Markdown-frontmatter.")]
   rescue JSON::ParserError
-    [Violation.new("biome-markdown", "`#{path}` kan ikke leses som JSON.")]
+    [Violation.new("biome-markdown", "#{code(path)} kan ikke leses som JSON.")]
   end
 
   # Like Hash#dig, but gives nil instead of raising when a value on the way is
@@ -148,17 +155,17 @@ module SharedFiles
     front = content[/\A---\r?\n(.*?)^---[ \t]*\r?$/m, 1]
     data = front && YAML.safe_load(front, aliases: false)
     value = data.is_a?(Hash) ? data["applyTo"] : nil
-    return [Violation.new("apply-to", "`#{path}` mangler `applyTo`.")] unless value.is_a?(String) && !value.strip.empty?
+    return [Violation.new("apply-to", "#{code(path)} mangler `applyTo`.")] unless value.is_a?(String) && !value.strip.empty?
 
     invalid = value.split(",", -1).map(&:strip).select do |glob|
       glob.empty? || glob.include?("\\") || glob.split("/").any? { |segment| segment.start_with?("_.") }
     end
     return [] if invalid.empty?
 
-    globs = invalid.uniq.map { |glob| glob.empty? ? "(tom)" : "`#{glob}`" }.join(", ")
-    [Violation.new("apply-to", "`#{path}`: ugyldige globber i `applyTo`: #{globs}.")]
+    globs = invalid.uniq.map { |glob| glob.empty? ? "(tom)" : code(glob) }.join(", ")
+    [Violation.new("apply-to", "#{code(path)}: ugyldige globber i `applyTo`: #{globs}.")]
   rescue Psych::Exception
-    [Violation.new("apply-to", "`#{path}`: frontmatter kan ikke leses som YAML.")]
+    [Violation.new("apply-to", "#{code(path)}: frontmatter kan ikke leses som YAML.")]
   end
 
   def repositories
@@ -171,11 +178,14 @@ module SharedFiles
     names
   end
 
-  # Returns the names in the manifest, or the selected ones when all of them
-  # are in the manifest.
-  def select_repositories(selected)
+  # Returns the names in the manifest when selection is nil or blank, and
+  # otherwise the selected names, which must all be in the manifest.
+  def select_repositories(selection)
     names = repositories
-    return names if selected.empty?
+    return names if selection.to_s.strip.empty?
+
+    selected = selection.split(/[\s,]+/).reject(&:empty?)
+    raise Error, "ugyldig utvalg av repoer" if selected.empty?
 
     unknown = selected - names
     raise Error, "ikke i #{MANIFEST}: #{unknown.join(', ')}" unless unknown.empty?
@@ -258,8 +268,15 @@ module SharedFiles
       else
         @github.write("POST", "#{repo}/git/refs", "ref" => "refs/heads/#{ROLLOUT_BRANCH}", "sha" => commit)
       end
-      @github.write("POST", "#{repo}/pulls",
-                    "title" => title, "head" => ROLLOUT_BRANCH, "base" => snapshot.branch, "body" => body)
+      created = @github.write("POST", "#{repo}/pulls",
+                              "title" => title, "head" => ROLLOUT_BRANCH, "base" => snapshot.branch, "body" => body)
+      # GitHub opens the pull request from the branch, not from a commit. If
+      # someone pushed after the ref was written, the pull request contains
+      # commits that were never checked, so it is closed again.
+      if SharedFiles.hash_dig(created, "head", "sha") != commit
+        @github.write("PATCH", "#{repo}/pulls/#{created.fetch('number')}", "state" => "closed")
+        raise Error, "branchen #{ROLLOUT_BRANCH} endret seg mens PR-en ble åpnet, så PR-en er lukket. Rydd opp manuelt."
+      end
       "åpnet PR"
     end
 
@@ -270,27 +287,28 @@ module SharedFiles
     # its net change is the managed file alone, so after the update it changes
     # nothing but the managed file, whoever made its commits.
     def update_pull(repo, name, pull, base, apply)
-      number = pull.fetch("number")
       head = SharedFiles.hash_dig(pull, "head", "sha").to_s
       owned = SharedFiles.hash_dig(pull, "user", "login") == @app_login &&
               SharedFiles.hash_dig(pull, "base", "ref") == base &&
               SharedFiles.hash_dig(pull, "head", "repo", "full_name") == "#{OWNER}/#{name}" &&
               only_managed_file?(@github.get("#{repo}/compare/#{SharedFiles.escape(base)}...#{head}"))
-      raise Error, "PR ##{number} fra #{ROLLOUT_BRANCH} er ikke utrullingens. Rydd opp manuelt." unless owned
+      raise Error, "den åpne PR-en fra #{ROLLOUT_BRANCH} er ikke utrullingens. Rydd opp manuelt." unless owned
 
       current = @github.get("#{repo}/contents/#{TARGET}?ref=#{head}")
-      return "PR ##{number} er allerede à jour" if current && SharedFiles.decode(current) == @template
-      return "ville oppdatert PR ##{number}" unless apply
+      return "PR-en er allerede à jour" if current && SharedFiles.decode(current) == @template
+      return "ville oppdatert PR-en" unless apply
 
       move_branch(repo, commit_template(repo, head))
-      "oppdaterte PR ##{number}"
+      "oppdaterte PR-en"
     end
 
     # GitHub lists at most 300 files in a comparison, so a longer list is
-    # never accepted.
+    # never accepted. A rename to the managed file also removes another file.
     def only_managed_file?(compare)
       files = compare.is_a?(Hash) ? Array(compare["files"]) : []
-      !files.empty? && files.length < 300 && files.all? { |file| file.is_a?(Hash) && file["filename"] == TARGET }
+      !files.empty? && files.length < 300 && files.all? do |file|
+        file.is_a?(Hash) && file["filename"] == TARGET && [nil, TARGET].include?(file["previous_filename"])
+      end
     end
 
     # Creates a commit with parent as its only parent, where the managed file
@@ -429,17 +447,17 @@ module SharedFiles
   def main(argv)
     command = argv.shift
     apply = false
-    selected = []
+    selection = nil
     OptionParser.new do |opts|
       opts.on("--apply") { apply = true }
-      opts.on("--repositories LIST") { |list| selected = list.split(/[\s,]+/).reject(&:empty?) }
+      opts.on("--repositories LIST") { |list| selection = list }
     end.parse!(argv)
     unless %w[check rollout list].include?(command) && argv.empty?
       raise Error, "usage: shared-files.rb check|rollout|list [--apply] [--repositories a,b]"
     end
     raise Error, "--apply gjelder bare rollout" if apply && command != "rollout"
 
-    names = select_repositories(selected)
+    names = select_repositories(selection)
     case command
     when "list"
       puts names.join(",")

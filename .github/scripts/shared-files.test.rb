@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "minitest/autorun"
+require "tempfile"
 require_relative "shared-files"
 
 # Answers GET requests from a fixed map and records every write. Like
@@ -22,6 +23,10 @@ class FakeGitHub
     @after_get = block
   end
 
+  def after_write(&block)
+    @after_write = block
+  end
+
   def get(path)
     response = @responses.fetch(path) { nil }
     @after_get&.call(path)
@@ -29,18 +34,26 @@ class FakeGitHub
   end
 
   def write(method, path, body)
-    sha = "new#{@writes.length + 1}"
-    @parents[sha] = body["parents"] if path.end_with?("/git/commits")
-    if method == "PATCH"
+    response = { "sha" => "new#{@writes.length + 1}" }
+    @parents[response["sha"]] = body["parents"] if path.end_with?("/git/commits")
+    if path.end_with?("/git/refs")
+      branch = body["ref"].delete_prefix("refs/heads/")
+      raise SharedFiles::Error, "GitHub POST: HTTP 422" if @refs[branch]
+
+      @refs[branch] = body["sha"]
+    elsif path.include?("/git/refs/heads/")
       branch = path.split("/git/refs/heads/").last
       parent = Array(@parents[body["sha"]]).first
       fast_forward = [parent, *@ancestors[parent]].include?(@refs[branch])
       raise SharedFiles::Error, "GitHub PATCH: HTTP 422" unless body["force"] || fast_forward
 
       @refs[branch] = body["sha"]
+    elsif path.end_with?("/pulls")
+      response = { "number" => 9, "head" => { "sha" => @refs[body["head"]] } }
     end
     @writes << [method, path, body]
-    { "sha" => sha }
+    @after_write&.call(method, path)
+    response
   end
 end
 
@@ -144,7 +157,7 @@ class SharedFilesViolationsTest < Minitest::Test
     cases = {
       "valid" => [file.call(%(applyTo: "**/*.kt,src/**/*.{ts,tsx}"\n)), []],
       "rewritten by biome" => [file.call(%(applyTo: "**/*.kt,**/_.gradle.kts"\n)), invalid.call("`**/_.gradle.kts`")],
-      "escaped" => [file.call(%(applyTo: "**/\\\\*.kt"\n)), invalid.call("`**/\\*.kt`")],
+      "escaped" => [file.call(%(applyTo: "**/\\\\*.kt"\n)), invalid.call("`**/\\u005c*.kt`")],
       "trailing comma" => [file.call(%(applyTo: "**/*.kt,"\n)), invalid.call("(tom)")],
       "only commas" => [file.call(%(applyTo: ",,"\n)), invalid.call("(tom)")],
       "missing" => [file.call(%(excludeAgent: "cloud-agent"\n)), ["`#{path}` mangler `applyTo`."]],
@@ -183,6 +196,33 @@ class SharedFilesCheckTest < Minitest::Test
     assert_includes out, "- ⚠️ old kunne ikke sjekkes: repoet er arkivert"
   end
 
+  def test_values_from_a_repository_cannot_add_lines_to_the_report
+    files = {
+      SharedFiles::TARGET => TEMPLATE,
+      ".github/instructions/x\n- ✅ fake`.instructions.md" => "---\napplyTo: \"**/_.x\"\n---\n",
+    }
+    github = FakeGitHub.new(repository_responses("open", files))
+    Tempfile.create("summary") do |summary|
+      ENV["GITHUB_STEP_SUMMARY"] = summary.path
+      out, = capture_io { SharedFiles.check(github, %w[open], template: TEMPLATE) }
+      [out, File.read(summary.path)].each do |text|
+        refute_includes text.lines.map(&:strip), "- ✅ fake`.instructions.md`: ugyldige globber i `applyTo`: `**/_.x`."
+        assert_includes text, "`.github/instructions/x\\u000a- ✅ fake\\u0060.instructions.md`"
+      end
+    ensure
+      ENV.delete("GITHUB_STEP_SUMMARY")
+    end
+  end
+
+  def test_a_selection_without_names_is_rejected_unless_it_is_blank
+    all = SharedFiles.repositories
+    assert_equal all, SharedFiles.select_repositories(nil)
+    assert_equal all, SharedFiles.select_repositories(" ")
+    assert_equal %w[lumi], SharedFiles.select_repositories(" lumi, ")
+    assert_raises(SharedFiles::Error) { SharedFiles.select_repositories(" , ") }
+    assert_raises(SharedFiles::Error) { SharedFiles.select_repositories("lumi,ukjent") }
+  end
+
   def test_http_errors_do_not_show_the_request_path
     http = Object.new
     def http.request(_req)
@@ -203,7 +243,7 @@ class SharedFilesRolloutTest < Minitest::Test
   PULLS = "#{REPO}/pulls?state=open&head=navikt:shared-files%2Fdependency-updates-instructions"
 
   def compare(files: [TARGET], ahead_by: 1)
-    { "ahead_by" => ahead_by, "files" => files.map { |file| { "filename" => file } } }
+    { "ahead_by" => ahead_by, "files" => files.map { |file| file.is_a?(Hash) ? file : { "filename" => file } } }
   end
 
   # A repository whose default branch main is at abc123. pull is an open pull
@@ -270,13 +310,13 @@ class SharedFilesRolloutTest < Minitest::Test
 
   def test_an_open_pull_request_with_the_template_is_left_alone
     github = repository("# Old\n", pull: pull, pull_content: TEMPLATE)
-    assert_equal "PR #7 er allerede à jour", rollout(github)
+    assert_equal "PR-en er allerede à jour", rollout(github)
     assert_empty github.writes
   end
 
   def test_an_open_pull_request_with_an_older_template_gets_a_commit_on_its_tip
     github = repository("# Old\n", pull: pull, pull_content: "# Older\n")
-    assert_equal "oppdaterte PR #7", rollout(github)
+    assert_equal "oppdaterte PR-en", rollout(github)
     assert_equal [%w[POST /git/trees], %w[POST /git/commits], ["PATCH", "/git/refs/heads/#{BRANCH}"]], calls(github)
     assert_equal "new2", github.refs[BRANCH]
   end
@@ -296,11 +336,22 @@ class SharedFilesRolloutTest < Minitest::Test
     refute_includes calls(github).map(&:first), "PATCH"
   end
 
+  def test_a_push_before_the_pull_request_is_opened_closes_it
+    github = repository("# Old\n")
+    github.after_write { |method, path| github.refs[BRANCH] = "intruder" if method == "POST" && path.end_with?("/git/refs") }
+    error = assert_raises(SharedFiles::Error) { rollout(github) }
+    assert_match(/PR-en er lukket/, error.message)
+    assert_equal ["PATCH", "#{REPO}/pulls/9", { "state" => "closed" }], github.writes.last
+  end
+
   def test_changes_that_the_rollout_did_not_make_are_never_touched
     cases = {
       "pull request by someone else" => repository("# Old\n", pull: pull(user: "someone"), pull_content: "# Older\n"),
       "pull request that changes another file" => repository("# Old\n", pull: pull, pull_content: "# Older\n",
                                                                        compare: compare(files: [TARGET, "x"])),
+      "pull request that renames another file" =>
+        repository("# Old\n", pull: pull, pull_content: "# Older\n",
+                               compare: compare(files: [{ "filename" => TARGET, "previous_filename" => "x" }])),
       "leftover branch with its own commits" => repository("# Old\n", branch: "old1", compare: compare(ahead_by: 1)),
     }
     cases.each do |name, github|

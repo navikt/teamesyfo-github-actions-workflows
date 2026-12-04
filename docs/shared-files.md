@@ -34,12 +34,13 @@ Et arkivert repo som fortsatt står i manifestet, får sjekken til å feile. Fje
 [`shared-files-rollout.yaml`](../.github/workflows/shared-files-rollout.yaml) kjører bare når noen starter den manuelt på default-branchen, og den trenger GitHub-appen.
 
 - Uten `apply` viser den bare hva den ville gjort, med et token som bare kan lese.
-- `repositories` begrenser kjøringen til noen av repoene i manifestet.
+- `repositories` begrenser kjøringen til noen av repoene i manifestet, adskilt med komma. Tom betyr alle. Et navn som ikke står i manifestet, eller en verdi med bare skilletegn, stopper jobben før den lager et token.
 - For hvert repo der filen avviker eller mangler, åpner den én PR fra branchen `shared-files/dependency-updates-instructions` mot default-branchen. PR-en endrer bare `dependency-updates.instructions.md`.
-- Finnes det en åpen PR fra branchen, legger den en ny commit på den, eller lar den være når den allerede har malen. Den gjenbruker bare en PR som appen har åpnet mot default-branchen, og som totalt bare endrer `dependency-updates.instructions.md`.
+- Finnes det en åpen PR fra branchen, legger den en ny commit på den, eller lar den være når den allerede har malen. Den gjenbruker bare en PR som appen har åpnet mot default-branchen, og som totalt bare endrer `dependency-updates.instructions.md`. En PR som døper om en annen fil til denne, godtas ikke.
 - Finnes branchen uten åpen PR, flytter den branchen fram bare når default-branchen allerede inneholder alle commitene på den, for eksempel etter en merge.
 - I alle andre tilfeller melder den repoet som feilet og rører ingenting. Da må noen rydde opp i branchen manuelt.
-- Den force-pusher aldri. Hver commit lages på den tippen den har sjekket, og GitHub avviser oppdateringen hvis noen har pushet i mellomtiden.
+- Den force-pusher aldri. Hver commit lages på den tippen den har sjekket, og GitHub avviser oppdateringen hvis noen har pushet i mellomtiden. GitHub åpner en PR fra branchen, ikke fra en commit. Peker ikke den nye PR-en på commiten som utrullingen laget, lukker utrullingen den igjen og melder repoet som feilet.
+- Den viser ikke PR-numre eller andre detaljer fra repoene, bare en fast status per repo.
 - Den merger aldri, og den retter ikke de andre reglene.
 
 Slik endrer du malen:
@@ -53,7 +54,9 @@ En åpen Dependabot-PR får de nye instruksjonene først når Dependabot rebaser
 
 ## Oppsett av GitHub-appen
 
-Appeieren kan gjenbruke en eksisterende app, for eksempel `teamesyfo-automerge`, eller lage en ny. Appen trenger:
+Avvikssjekken og utrullingen får appens private nøkkel. Med nøkkelen kan man lage token for alle repoer og tilganger som appen har, uansett hva workflowene ber om. Derfor er dette et krav: appen skal være installert bare på repoene i manifestet, og ha bare tilgangene under. Bruk en egen app, for eksempel `teamesyfo-shared-files`. Gjenbruk en eksisterende app bare hvis installasjonen og tilgangene er nøyaktig disse. Appeieren bekrefter installasjon og tilganger før nøkkelen legges inn.
+
+Appen trenger:
 
 - **Repository permissions:**
   - `Contents`: Read and write. Utrullingen lager branchen og committen.
@@ -61,9 +64,9 @@ Appeieren kan gjenbruke en eksisterende app, for eksempel `teamesyfo-automerge`,
   - `Metadata`: Read-only. Den er obligatorisk.
 - **Organization permissions:** ingen.
 - **Workflows:** ingen. Utrullingen skriver aldri i `.github/workflows/`.
-- **Installasjon:** på `navikt`, med tilgang til alle repoene i `.github/shared-files.yaml`, også dette repoet. Legg et nytt repo til i installasjonen før du legger det i manifestet.
+- **Installasjon:** på `navikt`, med **Only select repositories** og nøyaktig repoene i `.github/shared-files.yaml`, også dette repoet. Legg et nytt repo til i installasjonen før du legger det i manifestet, og fjern repoer fra installasjonen når de fjernes fra manifestet.
 
-Tokenet som jobbene lager, har bare de tilgangene jobben trenger, og bare for repoene i manifestet, også når appen er installert på flere. Avvikssjekken har `contents: read`. Utrullingen har `contents: read` og `pull-requests: read` i en tørrkjøring og `contents: write` og `pull-requests: write` med `apply`, og bare for repoene den kjører for. Mangler appen tilgang til ett av repoene, feiler jobben når den lager tokenet, før den leser eller skriver noe.
+Tokenene som jobbene lager, har bare de tilgangene jobben trenger, og bare for repoene i manifestet. Avvikssjekken har `contents: read`. Utrullingen har `contents: read` og `pull-requests: read` i en tørrkjøring og `contents: write` og `pull-requests: write` med `apply`, og bare for repoene den kjører for. Mangler appen tilgang til ett av repoene, feiler jobben når den lager tokenet, før den leser eller skriver noe.
 
 I dette repoet:
 
@@ -76,7 +79,7 @@ I dette repoet:
 ```sh
 ruby .github/scripts/shared-files.test.rb
 GH_TOKEN=$(gh auth token) ruby .github/scripts/shared-files.rb check
-GH_TOKEN=$(gh auth token) APP_SLUG=<appens slug> ruby .github/scripts/shared-files.rb rollout --repositories bro-frontend
+GH_TOKEN=$(gh auth token) APP_SLUG="appens-slug" ruby .github/scripts/shared-files.rb rollout --repositories bro-frontend
 ```
 
 `rollout` skriver bare med `--apply`. `APP_SLUG` sier hvilken app som eier utrullingens PR-er.

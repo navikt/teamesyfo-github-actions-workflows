@@ -14,7 +14,7 @@ on:
         type: boolean
         default: false
       repositories:
-        description: "Comma-separated repository names from .github/shared-files.yaml. Empty means all."
+        description: "Comma-separated repository names from .github/shared-files.yaml. Empty means all; an unknown name or only separators stops the run."
         type: string
         default: ""
 
