@@ -21,9 +21,8 @@ The agent replaces the Copilot code review of these pull requests. A review that
    - No comment from this run, for example because the agent failed or threat detection stopped the outputs: the workflow comments with a link to the run, then sets the label. Remove the label to try again.
    - A call to GitHub fails: the step fails without the label, and a later run takes the pull request again.
    The head is checked before the comment check and again just before the label is set. A commit that arrives in the short window between the last check and the label is not caught.
-8. After a push, the workflow asks Copilot code review to review the agent's diff. A review of the diff needs no upstream sources, so it works also when `github-actions[bot]` requests it.
-9. When the run has set the label, the workflow starts the selector again, so the next pull request in the queue does not wait for the next half hour. Only one run is active at a time per repository. The concurrency group uses `queue: max`, so waiting runs, also a `/copilot-fix` run, wait in order and are not replaced.
-10. v2 does not merge the pull request after the push, because it has a commit that is not from Dependabot. A human must approve it.
+8. When the run has set the label, the workflow starts the selector again, so the next pull request in the queue does not wait for the next half hour. Only one run is active at a time per repository. The concurrency group uses `queue: max`, so waiting runs, also a `/copilot-fix` run, wait in order and are not replaced.
+9. v2 does not merge the pull request after the push, because it has a commit that is not from Dependabot. A human must approve it.
 
 ## /copilot-fix
 
@@ -157,5 +156,5 @@ The compiled `.lock.yml` pins the selector and the shared file to commit SHAs. A
 - Every comment in the repository starts a short selector run in its own concurrency group, so it does not wait behind an agent run.
 - GitHub keeps at most 100 waiting runs per concurrency group. Further runs are cancelled.
 - A human can start CI without reading the diff. CI may then deploy the agent's code to dev.
-- The review before the push runs in the same job and with the same model as the agent. It reads the diff and the sources itself, but the agent writes its brief. The Copilot code review after the push is independent of the agent.
+- The review before the push runs in the same job and with the same model as the agent. It reads the diff and the sources itself, but the agent writes its brief. The workflow does not request a Copilot code review after the push. Such a review gets no upstream sources, so it would repeat a weaker version of the same review.
 - gh-aw `plugins:` is experimental, and the compiler warns about it. The plugin is pinned to the commit in `source.sha` of a Grillmester release, because the release tags point to a commit that holds only `marketplace.json`.

@@ -228,11 +228,12 @@ jobs:
             echo "::error::PR #$NUMBER har head $actual, ikke $EXPECTED. Pusher ikke."
             exit 1
           fi
-  # Etter en push: ber Copilot om review av diffen, og gjør PR-en til draft i
-  # repoer med ci-start: ready-for-review, der CI lytter på ready_for_review.
-  # GitHub krever contents: write for draft. Jobben sjekker ikke ut kode og
-  # kjører bare gh-kommandoer, så finalize beholder smalere rettigheter. Bare
-  # første forsøk endrer PR-en, så en ny kjøring overstyrer ikke et menneskes valg.
+  # CI lytter på ready_for_review i repoer med ci-start: ready-for-review.
+  # GitHub krever contents: write for å gjøre en PR om til draft. Jobben sjekker
+  # ikke ut kode og kjører bare én gh-kommando, så finalize beholder smalere
+  # rettigheter. Bare første forsøk endrer PR-en, så en ny kjøring overstyrer
+  # ikke et menneskes valg. Diffen er allerede reviewet før push, så workflowen
+  # ber ikke Copilot code review om en ny review.
   draft:
     needs: [activation, safe_outputs]
     if: ${{ !cancelled() && github.run_attempt == '1' && needs.safe_outputs.outputs.push_commit_sha != '' }}
@@ -241,17 +242,6 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      # En review av agentens diff trenger ingen kilder upstream, så den virker
-      # også når boten bestiller den. Den må bestilles før PR-en blir draft.
-      - name: Be Copilot om review av endringen
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          NUMBER: ${{ github.event.inputs.pr-number }}
-        run: |
-          gh api -X POST "repos/$REPO/pulls/$NUMBER/requested_reviewers" \
-            -f 'reviewers[]=copilot-pull-request-reviewer[bot]' > /dev/null \
-            || echo "::warning::Klarte ikke å be Copilot om review."
       - name: Gjør PR-en til draft
         env:
           GH_TOKEN: ${{ github.token }}
