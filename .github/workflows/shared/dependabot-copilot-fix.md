@@ -299,7 +299,9 @@ jobs:
           analysis_id=$(printf '%s\n' "$comments" | grep -E '^[0-9]+$' | tail -n 1 || true)
           if [ -n "$analysis_id" ]; then
             body=$(gh api "repos/$REPO/issues/comments/$analysis_id" --jq .body)
-            if [[ "$body" != *"$HEAD_MARKER"* ]]; then
+            # Samme regel som velgeren: markøren må stå på siste linje.
+            last_line=$(printf '%s\n' "$body" | grep -v '^[[:space:]]*$' | tail -n 1 || true)
+            if [ "$last_line" != "$HEAD_MARKER" ]; then
               gh api -X PATCH "repos/$REPO/issues/comments/$analysis_id" -f body="$body"$'\n\n'"$HEAD_MARKER" > /dev/null
             fi
           else

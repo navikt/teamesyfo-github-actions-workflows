@@ -21,7 +21,7 @@ The agent replaces the Copilot code review of these pull requests. A review that
    - A call to GitHub fails: the step fails without the label, and a later run takes the pull request again.
    The head is checked before the comment check and again just before the label is set. A commit that arrives in the short window between the last check and the label is not caught.
 8. After a push, the workflow asks Copilot code review to review the agent's diff. A review of the diff needs no upstream sources, so it works also when `github-actions[bot]` requests it.
-9. When the run has set the label, the workflow starts the selector again, so the next pull request in the queue does not wait for the next half hour. Each pull request has its own concurrency group, so two agents never work on the same pull request. A `/copilot-fix` run has a unique group, so another waiting run cannot replace it.
+9. When the run has set the label, the workflow starts the selector again, so the next pull request in the queue does not wait for the next half hour. Only one run is active at a time per repository. The concurrency group uses `queue: max`, so waiting runs, also a `/copilot-fix` run, wait in order and are not replaced.
 10. v2 does not merge the pull request after the push, because it has a commit that is not from Dependabot. A human must approve it.
 
 ## /copilot-fix
@@ -99,12 +99,13 @@ on:
 if: github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && needs.pre_activation.outputs.pr_number != ''
 
 concurrency:
-  # Én ventende kjøring per gruppe. En PR har sin egen gruppe, så to agenter
-  # aldri jobber på samme PR. En /copilot-fix-instruks får en unik gruppe, så
-  # den aldri blir erstattet av en annen ventende kjøring. Kommentarer og
-  # velgerkjøringer uten PR har egne grupper.
-  group: dependabot-copilot-fix-${{ github.event_name == 'issue_comment' && format('kommentar-{0}', github.event.comment.id) || github.event.inputs.instruction && format('instruks-{0}', github.run_id) || github.event.inputs.pr-number && format('pr-{0}', github.event.inputs.pr-number) || 'velger' }}
+  # Én kjøring om gangen per repo. queue: max holder alle ventende kjøringer i
+  # kø i stedet for å erstatte dem, så en /copilot-fix-instruks aldri går tapt.
+  # En kommentar starter bare velgeren og har egen gruppe, så den ikke venter
+  # bak en agentkjøring.
+  group: dependabot-copilot-fix${{ github.event_name == 'issue_comment' && format('-kommentar-{0}', github.event.comment.id) || '' }}
   cancel-in-progress: false
+  queue: max
   job-discriminator: ${{ github.run_id }}
 
 max-ai-credits: 1000
@@ -151,6 +152,6 @@ The compiled `.lock.yml` pins the selector and the shared file to commit SHAs. A
 
 - The agent reaches only GitHub, the package registries and the documentation sites in the shared file. A repository can add its own sites under `network.allowed`.
 - The agent cannot change `package.json` or lockfiles. It describes such changes in the comment.
-- Every comment in the repository starts a short selector run in its own concurrency group. GitHub keeps only one waiting run per group, so the groups are split by comment, instruction, pull request and selector run.
-- Agents can work on different pull requests at the same time.
+- Every comment in the repository starts a short selector run in its own concurrency group, so it does not wait behind an agent run.
+- GitHub keeps at most 100 waiting runs per concurrency group. Further runs are cancelled.
 - A human can start CI without reading the diff. CI may then deploy the agent's code to dev.
