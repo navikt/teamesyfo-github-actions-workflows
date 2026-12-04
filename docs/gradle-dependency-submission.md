@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   submit:
-    uses: navikt/teamesyfo-github-actions-workflows/.github/workflows/gradle-dependency-submission.yaml@main
+    uses: navikt/teamesyfo-github-actions-workflows/.github/workflows/gradle-dependency-submission.yaml@<full commit SHA> # vX.Y.Z
     permissions:
       contents: write
     with:
