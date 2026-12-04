@@ -18,7 +18,8 @@ The agent replaces the Copilot code review of these pull requests. A review that
    - The head is no longer the validated commit or the agent's push: no label. A later run analyses the new head.
    - The pull request has the agent's comment from this run: the label is set.
    - No comment from this run, for example because the agent failed or threat detection stopped the outputs: the workflow comments with a link to the run, then sets the label. Remove the label to try again.
-   - A call to GitHub fails: the step fails without the label, and a later run takes the pull request again.
+   - A call to GitHub fails: the step fails without the label. A later run can take the pull request again if it still qualifies. If the agent already pushed, the selector skips the pull request, because it has a commit from someone other than Dependabot. Use `/copilot-fix` to run it again.
+   - The run is cancelled before `finalize` starts: `finalize` does not run, so it adds no fallback comment, head marker or label. What the run already did stays, for example the agent's comment or push. If the agent pushed, the selector later skips the pull request for the same reason as above. Use `/copilot-fix` to run it again.
    The head is checked before the comment check and again just before the label is set. A commit that arrives in the short window between the last check and the label is not caught.
 8. After a push, the workflow asks Copilot code review to review the agent's diff. A review of the diff needs no upstream sources, so it works also when `github-actions[bot]` requests it.
 9. When the run has set the label, the workflow starts the selector again, so the next pull request in the queue does not wait for the next half hour. Only one run is active at a time per repository. The concurrency group uses `queue: max`, so waiting runs, also a `/copilot-fix` run, wait in order and are not replaced.
