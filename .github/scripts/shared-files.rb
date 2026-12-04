@@ -104,7 +104,7 @@ module SharedFiles
     return false if rules.any? { |rule| rule.key?("update-types") && !rule["update-types"].is_a?(Array) }
 
     rules.any? do |rule|
-      (!rule.key?("update-types") && !rule.key?("versions")) || rule["update-types"].include?(SEMVER_MAJOR)
+      (!rule.key?("update-types") && !rule.key?("versions")) || Array(rule["update-types"]).include?(SEMVER_MAJOR)
     end
   end
 

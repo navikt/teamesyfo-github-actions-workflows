@@ -182,6 +182,8 @@ class SharedFilesViolationsTest < Minitest::Test
       "no ignore" => [npm.call(nil), [missing]],
       "other ignore" => [npm.call([{ "dependency-name" => "react" }]), [missing]],
       "blank update-types" => [npm.call([major.merge("update-types" => nil)]), [missing]],
+      "versions only" => [npm.call([{ "dependency-name" => "@types/node", "versions" => [">= 25"] }]), [missing]],
+      "versions only, then major" => [npm.call([{ "dependency-name" => "@types/node", "versions" => [">= 25"] }, major]), []],
       "valid and malformed" => [npm.call([major, major.merge("update-types" => "version-update:semver-major")]), [missing]],
       "major as a string" => [npm.call([major.merge("update-types" => "version-update:semver-major")]), [missing]],
       "minor only" => [npm.call([major.merge("update-types" => ["version-update:semver-minor"])]), [missing]],
@@ -232,8 +234,14 @@ class SharedFilesCheckTest < Minitest::Test
     }
     github = FakeGitHub.new(repository_responses("open", files).merge(repository_responses("closed", files, visibility: "internal")))
 
-    local, = capture_io { assert_equal 1, SharedFiles.check(github, %w[open closed], template: TEMPLATE, details: true) }
-    actions, = capture_io { assert_equal 1, SharedFiles.check(github, %w[open closed], template: TEMPLATE, details: false) }
+    run = lambda do |actions|
+      actions ? ENV["GITHUB_ACTIONS"] = "true" : ENV.delete("GITHUB_ACTIONS")
+      capture_io { assert_equal 1, SharedFiles.check(github, %w[open closed], template: TEMPLATE) }.first
+    ensure
+      ENV.delete("GITHUB_ACTIONS")
+    end
+    local = run.call(false)
+    actions = run.call(true)
 
     assert_includes local, "`**/_.hemmelig`"
     assert_includes local, "`/hemmelig`"
