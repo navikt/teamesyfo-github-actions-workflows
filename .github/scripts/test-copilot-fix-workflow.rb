@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "fileutils"
+require "json"
 require "minitest/autorun"
 require "open3"
 require "tmpdir"
@@ -9,7 +10,8 @@ require "yaml"
 class LockfileWorkflowTest < Minitest::Test
   WORKFLOW = File.expand_path("../workflows/shared/dependabot-copilot-fix.md", __dir__)
   JOBS = YAML.safe_load(File.read(WORKFLOW).split(/^---\s*$/, 3).fetch(1)).fetch("jobs")
-  APPLY = JOBS.fetch("package_guard").fetch("steps").find { |step| step["id"] == "apply" }.fetch("run")
+  GUARD_STEPS = JOBS.fetch("package_guard").fetch("steps").to_h { |step| [step["id"], step["run"]] }
+  APPLY = GUARD_STEPS.fetch("apply")
   PUSH = JOBS.fetch("lockfile_push").fetch("steps").find { |step| step["id"] == "push" }.fetch("run")
 
   def setup
@@ -19,7 +21,7 @@ class LockfileWorkflowTest < Minitest::Test
     @branch = "dependabot/npm_and_yarn/example-2"
     FileUtils.mkdir_p(@repo)
     @env = {
-      "GIT_CONFIG_GLOBAL" => "/dev/null", "GIT_CONFIG_NOSYSTEM" => "1", "GIT_ALLOW_PROTOCOL" => "file",
+      "GIT_CONFIG_GLOBAL" => File.join(@tmp, "fixture.gitconfig"), "GIT_CONFIG_NOSYSTEM" => "1", "GIT_ALLOW_PROTOCOL" => "file",
       "RUNNER_TEMP" => @tmp, "GITHUB_OUTPUT" => File.join(@tmp, "outputs"),
       "GIT_TOKEN" => "fixture", "REPO" => "fixture/consumer", "HEAD_REF" => @branch,
       "LOCKFILE" => "package-lock.json",
@@ -28,12 +30,16 @@ class LockfileWorkflowTest < Minitest::Test
     git("init", "--quiet")
     git("config", "user.name", "Fixture")
     git("config", "user.email", "fixture@example.invalid")
-    git("config", "url.#{@remote}.insteadOf", "https://github.com/fixture/consumer.git")
-    git("checkout", "-qb", @branch)
-    write("package.json", '{"dependencies":{"example":"1.0.0"}}')
+    git("config", "--global", "url.#{@remote}.insteadOf", "https://github.com/fixture/consumer.git")
+    git("checkout", "-qb", "main")
+    write("package.json", '{"dependencies":{"example":"0.9.0"}}')
     write("package-lock.json", '{"lockfileVersion":3}')
     git("add", ".")
     git("commit", "-qm", "Initial dependency")
+    @default_sha = git("rev-parse", "HEAD")
+    git("checkout", "-qb", @branch)
+    write("package.json", '{"dependencies":{"example":"1.0.0"}}')
+    git("commit", "-qam", "Dependabot update")
     @env["VALIDATED_SHA"] = git("rev-parse", "HEAD")
     write("package.json", '{"dependencies":{"example":"2.0.0"}}')
     git("commit", "-qam", "Update dependency")
@@ -60,9 +66,23 @@ class LockfileWorkflowTest < Minitest::Test
     out.strip
   end
 
-  def run_step(script)
-    File.write(@env.fetch("GITHUB_OUTPUT"), "")
-    Open3.capture2e(@env, "bash", "-c", script, chdir: @repo)
+  def run_step(script, env: @env, chdir: @repo)
+    File.write(env.fetch("GITHUB_OUTPUT"), "")
+    Open3.capture2e(env, "bash", "-c", script, chdir: chdir)
+  end
+
+  # Each job attempt starts on a fresh runner. Only its downloaded artifact
+  # and the bare remote are available to the job with write permission.
+  def run_push
+    Dir.mktmpdir("push-runner", @tmp) do |runner|
+      temp = File.join(runner, "temp")
+      workspace = File.join(runner, "workspace")
+      FileUtils.mkdir_p([temp, workspace])
+      FileUtils.cp_r(File.join(@tmp, "prepared-lockfile"), temp)
+      result = run_step(PUSH, env: @env.merge("RUNNER_TEMP" => temp, "GITHUB_WORKSPACE" => workspace), chdir: workspace)
+      assert_empty Dir.glob(File.join(runner, "**", "package.json"), File::FNM_DOTMATCH), "push job checked out PR files"
+      result
+    end
   end
 
   def tip
@@ -72,9 +92,12 @@ class LockfileWorkflowTest < Minitest::Test
   def test_preparation_precedes_every_push
     guard = JOBS.fetch("package_guard")
     assert_equal({ "contents" => "read", "packages" => "read" }, guard.fetch("permissions"))
+    %w[check inputs prepare].each { |id| assert_includes guard.fetch("outputs").fetch("reason"), "steps.#{id}.outputs.reason" }
     assert_includes JOBS.fetch("head_guard").fetch("needs"), "package_guard"
     assert_includes JOBS.fetch("safe_outputs").fetch("if"), "needs.head_guard.result == 'success'"
-    assert_equal({ "contents" => "write" }, JOBS.fetch("lockfile_push").fetch("permissions"))
+    push = JOBS.fetch("lockfile_push")
+    assert_equal({ "contents" => "write" }, push.fetch("permissions"))
+    refute push.fetch("steps").any? { |step| step["uses"].to_s.start_with?("actions/checkout@") }, "push job checks out PR files"
   end
 
   def test_bundle_and_patch_must_agree_before_preparing_a_lockfile
@@ -83,21 +106,43 @@ class LockfileWorkflowTest < Minitest::Test
     git("bundle", "create", File.join(artifacts, "aw-fix.bundle"), @branch, "^#{@env.fetch("VALIDATED_SHA")}")
     patch = File.join(artifacts, "aw-fix.patch")
     File.write(patch, git("format-patch", "-1", "--stdout", @env.fetch("PUSHED_SHA")) + "\n")
-    git("checkout", "--quiet", "--detach", @env.fetch("VALIDATED_SHA"))
+    git("checkout", "--quiet", "--detach", @default_sha)
 
     out, status = run_step(APPLY)
     assert status.success?, out
     assert_equal "tree=#{@env.fetch("TREE")}", File.read(@env.fetch("GITHUB_OUTPUT")).strip
-    assert_equal @env.fetch("VALIDATED_SHA"), git("rev-parse", "HEAD")
+    assert_equal @default_sha, git("rev-parse", "HEAD")
+    assert_empty git("status", "--porcelain")
+    assert_equal git("show", "#{@env.fetch("VALIDATED_SHA")}:package.json"), File.read(File.join(@tmp, "copilot-fix-base.json"))
     assert_equal git("show", "#{@env.fetch("PUSHED_SHA")}:package.json"), File.read(File.join(@tmp, "copilot-fix-next.json"))
 
+    git("checkout", "--quiet", "--detach", @env.fetch("VALIDATED_SHA"))
     write("package.json", '{"dependencies":{"example":"3.0.0"}}')
     git("commit", "-qam", "Alternative dependency update")
     File.write(patch, git("format-patch", "-1", "--stdout", "HEAD") + "\n")
-    git("checkout", "--quiet", "--detach", @env.fetch("VALIDATED_SHA"))
+    git("checkout", "--quiet", "--detach", @default_sha)
     _, status = run_step(APPLY)
     refute status.success?
     refute_match(/^tree=/, File.read(@env.fetch("GITHUB_OUTPUT")))
+  end
+
+  def test_patch_only_series_applies_each_change_to_the_validated_tree
+    write("README.md", "Usage updated for the new dependency.\n")
+    git("add", "README.md")
+    git("commit", "-qm", "Update usage")
+    expected = git("rev-parse", "HEAD^{tree}")
+    artifacts = File.join(@tmp, "copilot-fix-agent")
+    FileUtils.mkdir_p(artifacts)
+    patch = git("format-patch", "--stdout", "#{@env.fetch("VALIDATED_SHA")}..HEAD")
+    File.write(File.join(artifacts, "aw-fix.patch"), patch + "\n")
+    git("checkout", "--quiet", "--detach", @default_sha)
+
+    out, status = run_step(APPLY)
+    assert status.success?, out
+    assert_equal "tree=#{expected}", File.read(@env.fetch("GITHUB_OUTPUT")).strip
+    refute File.exist?(File.join(@repo, "README.md"))
+    assert_equal @default_sha, git("rev-parse", "HEAD")
+    assert_empty git("status", "--porcelain")
   end
 
   def test_analysis_without_a_patch_skips_lockfile_preparation
@@ -107,14 +152,97 @@ class LockfileWorkflowTest < Minitest::Test
     assert_empty File.read(@env.fetch("GITHUB_OUTPUT"))
   end
 
+  # The fixture has no external dependencies. npm creates the baseline with
+  # the same offline resolver that will later check its byte-for-byte result.
+  def prepare_guard_fixture
+    tools_root = File.expand_path("../..", __dir__)
+    File.symlink(tools_root, File.join(@tmp, "copilot-fix-tools"))
+    @env.merge!("GITHUB_WORKSPACE" => @tmp, "npm_config_offline" => "true",
+                "npm_config_cache" => File.join(@tmp, "npm-cache"), "npm_config_userconfig" => "/dev/null")
+    git("checkout", "--quiet", "--detach", @default_sha)
+    manifest = { "name" => "fixture", "version" => "1.0.0", "private" => true }
+    write("package.json", JSON.generate(manifest) + "\n")
+    out, status = Open3.capture2e(@env, "npm", "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund", chdir: @repo)
+    assert status.success?, out
+    git("commit", "-qam", "Offline npm baseline")
+    @default_sha = git("rev-parse", "HEAD")
+    yield if block_given?
+    git("add", ".")
+    git("commit", "--allow-empty", "-qm", "Dependency update")
+    @env["VALIDATED_SHA"] = git("rev-parse", "HEAD")
+    FileUtils.cp(File.join(@repo, "package.json"), File.join(@tmp, "copilot-fix-base.json"))
+    File.write(File.join(@tmp, "copilot-fix-next.json"), JSON.pretty_generate(manifest) + "\n")
+    git("checkout", "--quiet", "--detach", @default_sha)
+  end
+
+  def guard_step(id, success: true)
+    out, status = run_step(GUARD_STEPS.fetch(id))
+    assert_equal success, status.success?, out
+    File.readlines(@env.fetch("GITHUB_OUTPUT"), chomp: true).map { |line| line.split("=", 2) }.to_h
+  end
+
+  def test_guard_rejects_an_existing_pr_configuration_change_before_resolution
+    prepare_guard_fixture { write(".npmrc", "fund=false\n") }
+    assert_equal "npm", guard_step("check").fetch("tool")
+    outputs = guard_step("inputs", success: false)
+    assert_match(/konfigurasjon/, outputs.fetch("reason"))
+    refute outputs.key?("validated_blob")
+  end
+
+  def test_guard_checks_the_validated_manifest_against_the_trusted_ancestor
+    prepare_guard_fixture do
+      manifest = JSON.parse(File.read(File.join(@repo, "package.json")))
+      write("package.json", JSON.generate(manifest.merge("name" => "renamed-fixture")))
+    end
+    assert_includes guard_step("check", success: false).fetch("reason"), "name"
+  end
+
+  def test_guard_rejects_an_unreproducible_lockfile_before_applying_the_edit
+    prepare_guard_fixture do
+      lock = JSON.parse(File.read(File.join(@repo, "package-lock.json")))
+      lock.fetch("packages")["node_modules/indirect"] = { "version" => "2.0.0" }
+      write("package-lock.json", JSON.pretty_generate(lock) + "\n")
+    end
+    @env["TOOL"] = guard_step("check").fetch("tool")
+    @env["VALIDATED_BLOB"] = guard_step("inputs").fetch("validated_blob")
+    outputs = guard_step("prepare", success: false)
+    assert_match(/kan ikke gjenskapes nøyaktig/, outputs.fetch("reason"))
+    refute outputs.key?("lock_blob")
+  end
+
+  def test_an_exact_baseline_and_unchanged_lockfile_need_no_artifact
+    # Formatting changes exercise both npm calls while leaving the lockfile identical.
+    prepare_guard_fixture { File.open(File.join(@repo, "package.json"), "a") { |file| file.puts } }
+    @env["TOOL"] = guard_step("check").fetch("tool")
+    @env["VALIDATED_BLOB"] = guard_step("inputs").fetch("validated_blob")
+    outputs = guard_step("prepare")
+    assert_equal "false", outputs.fetch("changed")
+    refute outputs.key?("lock_blob")
+    assert_equal @env.fetch("VALIDATED_BLOB"), git("hash-object", "--no-filters", File.join(@tmp, "copilot-fix-baseline", "package-lock.json"))
+  end
+
+  def test_offline_resolver_failure_has_a_reason_for_the_pr_report
+    prepare_guard_fixture
+    @env["TOOL"] = guard_step("check").fetch("tool")
+    @env["VALIDATED_BLOB"] = guard_step("inputs").fetch("validated_blob")
+    npm_dir = File.join(@tmp, "unavailable-npm")
+    FileUtils.mkdir_p(npm_dir)
+    File.write(File.join(npm_dir, "npm"), "#!/bin/sh\nexit 1\n")
+    FileUtils.chmod(0o755, File.join(npm_dir, "npm"))
+    @env["PATH"] = "#{npm_dir}:#{ENV.fetch('PATH')}"
+    outputs = guard_step("prepare", success: false)
+    assert_match(/kunne ikke lage lockfila/, outputs.fetch("reason"))
+    refute outputs.key?("lock_blob")
+  end
+
   def test_pushes_only_prepared_blob_and_can_retry_after_response_loss
-    out, status = run_step(PUSH)
+    out, status = run_push
     assert status.success?, out
     first = tip
-    assert_equal @env.fetch("PUSHED_SHA"), git("rev-parse", "#{first}^")
-    assert_equal @env.fetch("LOCKFILE"), git("diff", "--name-only", "#{first}^", first)
-    assert_equal @env.fetch("LOCK_BLOB"), git("rev-parse", "#{first}:package-lock.json")
-    out, status = run_step(PUSH)
+    assert_equal @env.fetch("PUSHED_SHA"), git("--git-dir=#{@remote}", "rev-parse", "#{first}^")
+    assert_equal @env.fetch("LOCKFILE"), git("--git-dir=#{@remote}", "diff", "--name-only", "#{first}^", first)
+    assert_equal @env.fetch("LOCK_BLOB"), git("--git-dir=#{@remote}", "rev-parse", "#{first}:package-lock.json")
+    out, status = run_push
     assert status.success?, out
     assert_equal first, tip
     assert_equal "head_sha=#{first}", File.read(@env.fetch("GITHUB_OUTPUT")).strip
@@ -122,7 +250,7 @@ class LockfileWorkflowTest < Minitest::Test
 
   def test_existing_lockfile_needs_no_follow_up_commit
     @env["LOCK_BLOB"] = ""
-    out, status = run_step(PUSH)
+    out, status = run_push
     assert status.success?, out
     assert_equal @env.fetch("PUSHED_SHA"), tip
     assert_equal "head_sha=#{tip}", File.read(@env.fetch("GITHUB_OUTPUT")).strip
@@ -133,16 +261,23 @@ class LockfileWorkflowTest < Minitest::Test
     other = git("rev-parse", "HEAD")
     git("push", "--quiet", @remote, "HEAD:refs/heads/#{@branch}")
     git("checkout", "--quiet", "--detach", @env.fetch("PUSHED_SHA"))
-    _, status = run_step(PUSH)
+    _, status = run_push
     refute status.success?
     assert_equal other, tip
+  end
+
+  def test_a_deleted_branch_is_not_recreated
+    git("push", "--quiet", @remote, ":refs/heads/#{@branch}")
+    _, status = run_push
+    refute status.success?
+    assert_empty git("--git-dir=#{@remote}", "for-each-ref", "--format=%(refname)", "refs/heads/#{@branch}")
   end
 
   def test_mismatched_artifact_or_tree_does_not_update_the_branch
     %w[LOCK_BLOB TREE].each do |key|
       expected = @env.fetch(key)
       @env[key] = "0" * 40
-      _, status = run_step(PUSH)
+      _, status = run_push
       refute status.success?, key
       assert_equal @env.fetch("PUSHED_SHA"), tip
       @env[key] = expected

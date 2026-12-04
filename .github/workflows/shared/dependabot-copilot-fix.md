@@ -31,7 +31,7 @@ plugins:
 
 # Agenten jobber på den committen pre-activation validerte.
 pre-agent-steps:
-  - name: Sjekk ut validert PR-commit
+  - name: Kontroller validert PR-commit
     env:
       HEAD_REF: ${{ needs.pre_activation.outputs.head_ref }}
       HEAD_SHA: ${{ needs.pre_activation.outputs.head_sha }}
@@ -42,7 +42,6 @@ pre-agent-steps:
         echo "::error::origin/$HEAD_REF er $actual, ikke $HEAD_SHA."
         exit 1
       fi
-      git checkout -B "$HEAD_REF" "$HEAD_SHA"
   # gh-aw sjekker ut pluginen i workspace. Uten dette kan en commit ta den med,
   # og da avviser allowed-files pushen.
   - name: Hold plugin-katalogen utenfor git
@@ -64,29 +63,85 @@ pre-agent-steps:
   # feilet jobb på den validerte commiten legges i /tmp/gh-aw/agent/ci-logs.
   # Pakker fra GitHub Packages krever token, og sandkassen har ikke token.
   # Avhengighetene installeres derfor her, uten install-skript.
-  - name: Installer avhengigheter for agenten
+  - name: Installer avhengigheter fra betrodd pakkeoppsett
     env:
       NPM_AUTH_TOKEN: ${{ github.token }}
       SOURCE_SHA: ${{ needs.pre_activation.outputs.source_sha }}
+      HEAD_SHA: ${{ needs.pre_activation.outputs.head_sha }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       COREPACK_ENV_FILE: "0"
       COREPACK_ENABLE_UNSAFE_CUSTOM_URLS: "0"
       COREPACK_DEFAULT_TO_LATEST: "0"
     run: |
       set -euo pipefail
-      if [ -f pnpm-lock.yaml ]; then
-        # Samme kontroll som ved generering av lockfila. Den hentes fra den
-        # pinnede velgeren og ligger utenfor PR-ens arbeidskatalog.
-        if ! [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || \
-           ! curl -fsSL "https://raw.githubusercontent.com/navikt/teamesyfo-github-actions-workflows/$SOURCE_SHA/actions/dependabot-automerge/copilot-fix/check-pnpm-config.rb" \
-             -o "$RUNNER_TEMP/check-pnpm-config.rb" || ! ruby "$RUNNER_TEMP/check-pnpm-config.rb"; then
-          echo "::warning::Kunne ikke validere pnpm-oppsettet. Hopper over installasjonen."
-          exit 0
-        fi
-        corepack pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile \
-          || echo "::warning::Klarte ikke å installere pnpm-avhengighetene."
-      elif [ -f package-lock.json ]; then
-        npm ci --ignore-scripts --no-audit --no-fund || echo "::warning::Klarte ikke å installere npm-avhengighetene."
+      skip() { echo "::warning::$1 Hopper over installasjonen før agenten."; exit 0; }
+      # Standard-checkouten i en dispatch på default-branchen inneholder betrodd
+      # repooppsett. PR-koden sjekkes først ut i neste steg, etter at tokenet er borte.
+      [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ] && [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ] \
+        || skip "Kjøringen har ikke konsumentens default-branch som utgangspunkt."
+      [ -f pnpm-lock.yaml ] || [ -f package-lock.json ] || exit 0
+      [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || skip "En pinnet commit mangler."
+      # gh-aw henter PR-branchene med --depth=1. Ved grunne refs gir GitHub
+      # felles stamfar av de to faste SHA-ene, også når default-branchen har flyttet seg.
+      base=$(git merge-base --all "$GITHUB_SHA" "$HEAD_SHA" || true)
+      if [ -z "$base" ]; then
+        base=$(GH_TOKEN="$NPM_AUTH_TOKEN" gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...$HEAD_SHA?per_page=1" --jq .merge_base_commit.sha) \
+          || skip "Kunne ikke finne felles stamfar."
       fi
+      [[ "$base" =~ ^[0-9a-f]{40}$ ]] || skip "Felles stamfar må være entydig."
+      if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+        header=$(printf 'x-access-token:%s' "$NPM_AUTH_TOKEN" | base64 | tr -d '\n')
+        echo "::add-mask::$header"
+        git -c "http.https://github.com/.extraheader=Authorization: Basic $header" fetch --quiet --no-tags \
+          --no-recurse-submodules --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$base" || skip "Kunne ikke hente felles stamfar."
+      fi
+      git checkout --quiet --detach "$base"
+      if [ -f pnpm-lock.yaml ]; then tool=pnpm; lock=pnpm-lock.yaml; else tool=npm; lock=package-lock.json; fi
+      for path in package.json "$lock"; do
+        mode=$(git ls-tree HEAD -- "$path" | cut -d' ' -f1)
+        [[ "$mode" =~ ^100(644|755)$ && "$(git ls-tree "$HEAD_SHA" -- "$path" | cut -d' ' -f1)" = "$mode" ]] \
+          || skip "Manifestet og lockfila må være vanlige filer med uendret modus."
+      done
+      # Delta i vanlig kildekode endrer ikke installasjonen. Ethvert annet
+      # konfigurasjonsavvik fra den betrodde commiten krever manuell verifisering.
+      excluded=(':(top,exclude)package.json' ":(top,exclude)$lock")
+      for ext in ts tsx js jsx css scss kt java; do excluded+=(":(top,glob,exclude)src/**/*.$ext"); done
+      git diff --quiet HEAD "$HEAD_SHA" -- . "${excluded[@]}" || skip "Repooppsettet avviker fra default-branchen."
+      [ ! -e node_modules ] && [ ! -L node_modules ] || skip "Arbeidskatalogen har allerede node_modules."
+      tmp=$(mktemp -d "$RUNNER_TEMP/dependency-install.XXXXXX")
+      for file in package-json.js lockfile.sh check-pnpm-config.rb; do
+        curl -fsSL "https://raw.githubusercontent.com/navikt/teamesyfo-github-actions-workflows/$SOURCE_SHA/actions/dependabot-automerge/copilot-fix/$file" \
+          -o "$tmp/$file" || skip "Kunne ikke hente pinnet installasjonskontroll."
+      done
+      git cat-file blob "$HEAD_SHA:package.json" > "$tmp/manifest"
+      GITHUB_OUTPUT=/dev/null node "$tmp/package-json.js" package.json "$tmp/manifest" . \
+        || skip "Manifestendringen støttes ikke."
+      # Gjenopprett de to versjonerte filene også ved registerfeil. Hold en
+      # ufullstendig installasjon borte fra agentens arbeidskatalog.
+      complete=false
+      restore() {
+        git restore --source="$base" --worktree -- package.json "$lock" || exit 1
+        if [ "$complete" != true ] && [ -d node_modules ]; then mv -- node_modules "$tmp/incomplete-node-modules" || exit 1; fi
+      }
+      trap restore EXIT
+      if ! cmp -s package.json "$tmp/manifest"; then
+        cat "$tmp/manifest" > package.json
+        GITHUB_OUTPUT=/dev/null bash "$tmp/lockfile.sh" "$tool" "$lock" || skip "Kunne ikke gjenskape lockfila."
+      fi
+      [ "$(git hash-object --no-filters -- "$lock")" = "$(git rev-parse "$HEAD_SHA:$lock")" ] \
+        || skip "Lockfila avviker fra det betrodde pakkeoppsettet."
+      if [ "$tool" = pnpm ]; then
+        ruby "$tmp/check-pnpm-config.rb" || skip "pnpm-oppsettet støttes ikke."
+        corepack pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile || skip "pnpm-installasjonen feilet."
+      else
+        npm ci --ignore-scripts --no-audit --no-fund || skip "npm-installasjonen feilet."
+      fi
+      complete=true
+  - name: Sjekk ut validert PR-commit for agenten
+    env:
+      HEAD_REF: ${{ needs.pre_activation.outputs.head_ref }}
+      HEAD_SHA: ${{ needs.pre_activation.outputs.head_sha }}
+    run: git checkout -B "$HEAD_REF" "$HEAD_SHA"
   - name: Hent logger fra feilede CI-jobber
     env:
       GH_TOKEN: ${{ github.token }}
@@ -229,13 +284,14 @@ jobs:
   # Ved en manifestendring må de beskrive nøyaktig samme tre.
   package_guard:
     needs: [pre_activation, activation, agent, detection]
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
       packages: read
     outputs:
-      reason: ${{ steps.apply.outputs.reason || steps.pin.outputs.reason || steps.check.outputs.reason }}
+      reason: ${{ steps.apply.outputs.reason || steps.pin.outputs.reason || steps.check.outputs.reason || steps.inputs.outputs.reason || steps.prepare.outputs.reason }}
       tree: ${{ steps.apply.outputs.tree }}
       lockfile: ${{ steps.check.outputs.lockfile }}
       lock_blob: ${{ steps.prepare.outputs.lock_blob }}
@@ -247,11 +303,11 @@ jobs:
         with:
           name: agent
           path: ${{ runner.temp }}/copilot-fix-agent
-      - name: Sjekk ut validert PR-commit
+      - name: Sjekk ut konsumentens default-branch
         if: contains(needs.agent.outputs.output_types, 'push_to_pull_request_branch')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.pre_activation.outputs.head_sha }}
+          ref: refs/heads/${{ github.event.repository.default_branch }}
           path: pr
           fetch-depth: 0
           persist-credentials: false
@@ -260,6 +316,7 @@ jobs:
         id: apply
         env:
           HEAD_REF: ${{ needs.pre_activation.outputs.head_ref }}
+          VALIDATED_SHA: ${{ needs.pre_activation.outputs.head_sha }}
         working-directory: pr
         run: |
           set -euo pipefail
@@ -274,18 +331,29 @@ jobs:
           if [ ${#bundles[@]} -gt 1 ] || [ ${#patches[@]} -gt 1 ]; then
             stop "agenten har laget mer enn én bundle eller patch"
           fi
-          base=$(git rev-parse HEAD)
+          base=$VALIDATED_SHA
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]] || stop "ugyldig commit-ID"
+          git cat-file -e "$base^{commit}" || stop "validert commit er utilgjengelig"
           tips=()
           if [ ${#bundles[@]} -eq 1 ]; then
             heads=$(git bundle unbundle "${bundles[0]}") || stop "bundelen kunne ikke leses"
             tip=$(awk -v ref="refs/heads/$HEAD_REF" '$2 == ref {print $1}' <<< "$heads")
             [[ "$tip" =~ ^[0-9a-f]{40}$ ]] || stop "bundelen mangler forventet branch"
+            git merge-base --is-ancestor "$base" "$tip" || stop "bundelen bygger ikke på validert commit"
             tips+=("$tip")
           fi
           if [ ${#patches[@]} -eq 1 ] && [ -s "${patches[0]}" ] && ! grep -q 'Failed to generate patch' "${patches[0]}"; then
-            git -c user.name=Workflow -c user.email=workflow@localhost \
-              am --quiet "${patches[0]}" || stop "patchen kunne ikke brukes på den validerte commiten"
-            tips+=("$(git rev-parse HEAD)")
+            # Hver e-post er én commit. Bruk kun en egen indeks, også når
+            # to commits endrer samme linje. Arbeidstreet forblir betrodd.
+            maildir=$(mktemp -d "$RUNNER_TEMP/copilot-fix-mail.XXXXXX")
+            git mailsplit -o"$maildir" -- "${patches[0]}" >/dev/null || stop "patchen er ikke en e-postserie"
+            export GIT_INDEX_FILE="$maildir/index"
+            git read-tree "$base"
+            for mail in "$maildir"/[0-9]*; do
+              git mailinfo "$maildir/message" "$maildir/diff" < "$mail" >/dev/null || stop "patchen kunne ikke leses"
+              git apply --cached --binary --whitespace=nowarn "$maildir/diff" || stop "patchen kunne ikke brukes på validert commit"
+            done
+            tips+=("$(git write-tree)")
           fi
           touched=false
           for tip in "${tips[@]}"; do
@@ -299,8 +367,8 @@ jobs:
           mode=$(git ls-tree "$base" -- package.json | cut -d' ' -f1)
           [[ "$mode" =~ ^100(644|755)$ ]] && [ "$(git ls-tree "$tree" -- package.json | cut -d' ' -f1)" = "$mode" ] \
             || stop "package.json må være en eksisterende vanlig fil med uendret modus"
-          git show "$tree:package.json" > "$RUNNER_TEMP/copilot-fix-next.json"
-          git checkout --quiet --detach "$base"
+          git cat-file blob "$tree:package.json" > "$RUNNER_TEMP/copilot-fix-next.json"
+          git cat-file blob "$base:package.json" > "$RUNNER_TEMP/copilot-fix-base.json"
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
       - name: Kontroller at velgeren er pinnet til en commit
         id: pin
@@ -320,40 +388,104 @@ jobs:
           path: copilot-fix-tools
           sparse-checkout: actions/dependabot-automerge/copilot-fix
           persist-credentials: false
-      - name: Kontroller package.json
+      - name: Kontroller manifestene mot en betrodd baseline
         id: check
         if: steps.apply.outputs.tree != ''
+        working-directory: pr
+        env:
+          VALIDATED_SHA: ${{ needs.pre_activation.outputs.head_sha }}
         run: |
-          node copilot-fix-tools/actions/dependabot-automerge/copilot-fix/package-json.js \
-            pr/package.json "$RUNNER_TEMP/copilot-fix-next.json" pr
+          set -euo pipefail
+          # HEAD er default-branchen. Felles stamfar er også betrodd når
+          # default-branchen har fått andre endringer etter Dependabots oppdatering.
+          if ! base=$(git merge-base --all HEAD "$VALIDATED_SHA") || [[ ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "reason=fant ingen entydig felles stamfar med default-branchen" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          clean="$RUNNER_TEMP/copilot-fix-baseline"
+          git worktree add --quiet --detach "$clean" "$base" || {
+            echo "reason=kunne ikke klargjøre arbeidstreet fra felles stamfar" >> "$GITHUB_OUTPUT"; exit 1
+          }
+          check=../copilot-fix-tools/actions/dependabot-automerge/copilot-fix/package-json.js
+          # Ingen konfigurasjon fra PR-en er sjekket ut. Kontroller både
+          # Dependabots endring og agentens endring før pakkebehandleren får token.
+          node "$check" "$clean/package.json" "$RUNNER_TEMP/copilot-fix-base.json" "$clean"
+          node "$check" "$RUNNER_TEMP/copilot-fix-base.json" "$RUNNER_TEMP/copilot-fix-next.json" "$clean"
+      - name: Kontroller hvilke pakkefiler som har endret seg
+        id: inputs
+        if: steps.apply.outputs.tree != ''
+        working-directory: pr
+        env:
+          VALIDATED_SHA: ${{ needs.pre_activation.outputs.head_sha }}
+          LOCKFILE: ${{ steps.check.outputs.lockfile }}
+        run: |
+          set -euo pipefail
+          base=$(git -C "$RUNNER_TEMP/copilot-fix-baseline" rev-parse HEAD)
+          case "$LOCKFILE" in pnpm-lock.yaml|package-lock.json) ;; *) exit 1 ;; esac
+          for file in package.json "$LOCKFILE"; do
+            mode=$(git ls-tree "$base" -- "$file" | cut -d' ' -f1)
+            [[ "$mode" =~ ^100(644|755)$ && "$(git ls-tree "$VALIDATED_SHA" -- "$file" | cut -d' ' -f1)" = "$mode" ]] \
+              || { echo "reason=manifestet og lockfila må være vanlige filer med uendret modus" >> "$GITHUB_OUTPUT"; exit 1; }
+          done
+          # Tidligere kildefikser under src kan følge med PR-en. Bare data
+          # fra rotmanifestet leses fra den. Øvrig pakkeoppsett må være urørt.
+          excluded=(':(top,exclude)package.json' ":(top,exclude)$LOCKFILE")
+          for ext in ts tsx js jsx css scss kt java; do excluded+=(":(top,glob,exclude)src/**/*.$ext"); done
+          git diff --quiet "$base" "$VALIDATED_SHA" -- . "${excluded[@]}" || {
+            echo "reason=PR-en endrer også konfigurasjon eller filer utenfor støttet omfang. Oppdater lockfila manuelt." >> "$GITHUB_OUTPUT"
+            exit 1
+          }
+          echo "validated_blob=$(git rev-parse "$VALIDATED_SHA:$LOCKFILE")" >> "$GITHUB_OUTPUT"
       - name: Sett opp Node.js
         if: steps.apply.outputs.tree != ''
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           package-manager-cache: false
-      - name: Lag lockfil på validert commit med godkjent package.json
+      - name: Gjenskap og oppdater lockfila fra default-branchens pakkeoppsett
         id: prepare
         if: steps.apply.outputs.tree != ''
         env:
           NPM_AUTH_TOKEN: ${{ github.token }}
           TOOL: ${{ steps.check.outputs.tool }}
           LOCKFILE: ${{ steps.check.outputs.lockfile }}
-        working-directory: pr
+          VALIDATED_BLOB: ${{ steps.inputs.outputs.validated_blob }}
         run: |
           set -euo pipefail
-          cat "$RUNNER_TEMP/copilot-fix-next.json" > package.json
-          bash ../copilot-fix-tools/actions/dependabot-automerge/copilot-fix/lockfile.sh "$TOOL" "$LOCKFILE"
-          if ! git diff --quiet -- "$LOCKFILE"; then
-            echo "lock_blob=$(git hash-object --no-filters -- "$LOCKFILE")" >> "$GITHUB_OUTPUT"
+          prepare="$GITHUB_WORKSPACE/copilot-fix-tools/actions/dependabot-automerge/copilot-fix/lockfile.sh"
+          cd "$RUNNER_TEMP/copilot-fix-baseline"
+          # Les aldri PR-ens lockfil inn i pakkebehandleren. Bevis at
+          # Dependabots oppdatering kan gjenskapes med den betrodde lockfila.
+          if ! cmp -s package.json "$RUNNER_TEMP/copilot-fix-base.json"; then
+            cp "$RUNNER_TEMP/copilot-fix-base.json" package.json
+            if ! GITHUB_OUTPUT=/dev/null bash "$prepare" "$TOOL" "$LOCKFILE"; then
+              echo "reason=pakkebehandleren kunne ikke gjenskape Dependabots lockfil" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
           fi
+          if [ "$(git hash-object --no-filters -- "$LOCKFILE")" != "$VALIDATED_BLOB" ]; then
+            echo "reason=Dependabots lockfil kan ikke gjenskapes nøyaktig fra felles stamfar. Oppdater lockfila manuelt." >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          if ! git diff --quiet; then
+            git add -- package.json "$LOCKFILE"
+            git -c core.hooksPath=/dev/null -c user.name=Workflow -c user.email=workflow@localhost \
+              commit --quiet --no-gpg-sign -m "Gjenskapt avhengighetsoppdatering"
+          fi
+          cp "$RUNNER_TEMP/copilot-fix-next.json" package.json
+          if ! bash "$prepare" "$TOOL" "$LOCKFILE"; then
+            echo "reason=pakkebehandleren kunne ikke lage lockfila for den godkjente manifestendringen" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          blob=$(git hash-object --no-filters -- "$LOCKFILE")
+          if [ "$blob" != "$VALIDATED_BLOB" ]; then echo "lock_blob=$blob" >> "$GITHUB_OUTPUT"; fi
       - name: Ta vare på ferdig lockfil
         id: upload
         if: steps.prepare.outputs.lock_blob != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: prepared-lockfile-${{ github.run_attempt }}
-          path: pr/${{ steps.check.outputs.lockfile }}
+          path: ${{ runner.temp }}/copilot-fix-baseline/${{ steps.check.outputs.lockfile }}
           if-no-files-found: error
           retention-days: 7
   # Stopper pushen hvis PR-en har fått en ny commit etter at agenten startet.
@@ -379,7 +511,7 @@ jobs:
   # Dette er eneste jobb som skriver lockfila. Den kjører ingen kode fra PR-en.
   lockfile_push:
     needs: [pre_activation, activation, package_guard, safe_outputs]
-    if: ${{ !cancelled() && needs.safe_outputs.outputs.push_commit_sha != '' && needs.package_guard.outputs.tree != '' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && !cancelled() && needs.safe_outputs.outputs.push_commit_sha != '' && needs.package_guard.outputs.tree != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -387,13 +519,6 @@ jobs:
     outputs:
       head_sha: ${{ steps.push.outputs.head_sha }}
     steps:
-      - name: Sjekk ut den pushede commiten
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.safe_outputs.outputs.push_commit_sha }}
-          path: pr
-          fetch-depth: 0
-          persist-credentials: false
       - name: Hent den kontrollerte lockfila
         if: needs.package_guard.outputs.lock_blob != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -412,10 +537,21 @@ jobs:
           HEAD_REF: ${{ needs.pre_activation.outputs.head_ref }}
           VALIDATED_SHA: ${{ needs.pre_activation.outputs.head_sha }}
           PUSHED_SHA: ${{ needs.safe_outputs.outputs.push_commit_sha }}
-        working-directory: pr
         run: |
           set -euo pipefail
-          [[ "$TREE" =~ ^[0-9a-f]{40}$ && "$(git rev-parse 'HEAD^{tree}')" = "$TREE" ]] \
+          [[ "$PUSHED_SHA" =~ ^[0-9a-f]{40}$ && "$VALIDATED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$HEAD_REF" == dependabot/* ]]
+          git check-ref-format "refs/heads/$HEAD_REF"
+          # Skrivejobben behandler bare Git-objekter og den kontrollerte lockfila.
+          objects=$(mktemp -d "$RUNNER_TEMP/lockfile-objects.XXXXXX")
+          git init --quiet --bare --template= "$objects"
+          cd "$objects"
+          remote="https://github.com/$REPO.git"
+          header=$(printf 'x-access-token:%s' "$GIT_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$header"
+          auth=(-c "http.https://github.com/.extraheader=Authorization: Basic $header")
+          git "${auth[@]}" fetch --quiet --no-tags --no-recurse-submodules "$remote" "$PUSHED_SHA"
+          [[ "$TREE" =~ ^[0-9a-f]{40}$ && "$(git rev-parse "$PUSHED_SHA^{tree}")" = "$TREE" ]] \
             || { echo "::error::Den pushede commiten har annet innhold enn den kontrollerte."; exit 1; }
           git merge-base --is-ancestor "$VALIDATED_SHA" "$PUSHED_SHA"
           if [ -z "$LOCK_BLOB" ]; then
@@ -427,7 +563,7 @@ jobs:
           [ -f "$file" ] && [ ! -L "$file" ] || exit 1
           blob=$(git hash-object -w --no-filters -- "$file")
           [ "$blob" = "$LOCK_BLOB" ] || { echo "::error::Lockfila stemmer ikke med den kontrollerte."; exit 1; }
-          mode=$(git ls-tree HEAD -- "$LOCKFILE" | cut -d' ' -f1)
+          mode=$(git ls-tree "$PUSHED_SHA" -- "$LOCKFILE" | cut -d' ' -f1)
           [[ "$mode" =~ ^100(644|755)$ ]] || exit 1
           git read-tree "$TREE"
           git update-index --cacheinfo "$mode,$blob,$LOCKFILE"
@@ -437,11 +573,8 @@ jobs:
           date=$(git show -s --format=%cI "$PUSHED_SHA")
           commit=$(GIT_AUTHOR_DATE="$date" GIT_COMMITTER_DATE="$date" git commit-tree "$(git write-tree)" \
             -p "$PUSHED_SHA" -m "Oppdater $LOCKFILE")
-          header=$(printf 'x-access-token:%s' "$GIT_TOKEN" | base64 | tr -d '\n')
-          echo "::add-mask::$header"
-          git -c "http.https://github.com/.extraheader=Authorization: Basic $header" \
-            push --force-with-lease="refs/heads/$HEAD_REF:$PUSHED_SHA" \
-            "https://github.com/$REPO.git" "$commit:refs/heads/$HEAD_REF"
+          git "${auth[@]}" push --force-with-lease="refs/heads/$HEAD_REF:$PUSHED_SHA" \
+            "$remote" "$commit:refs/heads/$HEAD_REF"
           echo "head_sha=$commit" >> "$GITHUB_OUTPUT"
   # En menneskelig ready_for_review-hendelse kan starte CI på ferdig head.
   draft:
