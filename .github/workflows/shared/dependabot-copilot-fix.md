@@ -491,11 +491,13 @@ modell sandkassen ikke støtter.
    - Verdikten er `APPROVED` eller `CONCERNS`.
    - Svaret er komplett, med funn per linse og en avslutning om hva som ble
      lest.
-   - Ingen funn er merket `material`.
+   - Hvert funn er merket `material` eller `minor`, og ingen er merket
+     `material`.
 
    Alt annet teller som et åpent funn, også uten `material`-merking. Det
-   gjelder `CHANGES_REQUIRED`, `MISSING_EVIDENCE`, en review som mangler eller
-   feiler, og et svar som er ufullstendig eller avkuttet.
+   gjelder `CHANGES_REQUIRED`, `MISSING_EVIDENCE`, et funn uten merking, en
+   review som mangler eller feiler, og et svar som er ufullstendig eller
+   avkuttet.
 
    Ved et åpent funn retter du funnet eller skaffer beviset, verifiserer på
    nytt og ber om én ny review. Er den andre reviewen heller ikke godkjent,
