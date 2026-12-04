@@ -15,7 +15,15 @@ const LOCKFILES = { 'pnpm-lock.yaml': 'pnpm', 'package-lock.json': 'npm' }
 const UNSUPPORTED_LOCKFILES = ['npm-shrinkwrap.json', 'yarn.lock', 'bun.lock', 'bun.lockb', 'deno.lock']
 
 const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/
-const VERSION = String.raw`v?(?:0|[1-9]\d*|[xX*])(?:\.(?:0|[1-9]\d*|[xX*])){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?`
+// A subset of the ranges that npm accepts. A range outside the subset is
+// rejected, which only stops the push.
+const NUMBER = String.raw`(?:0|[1-9]\d*)`
+const PART = String.raw`(?:0|[1-9]\d*|[xX*])`
+const IDENTIFIER = String.raw`(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)`
+const PRERELEASE = String.raw`-${IDENTIFIER}(?:\.${IDENTIFIER})*`
+const BUILD = String.raw`\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*`
+// A prerelease or build needs a full version, as in semver.
+const VERSION = String.raw`v?(?:${NUMBER}\.${NUMBER}\.${NUMBER}(?:${PRERELEASE})?(?:${BUILD})?|${PART}(?:\.${PART}){0,2})`
 const COMPARATOR = new RegExp(String.raw`^(?:[<>]=?|=|\^|~)?${VERSION}$`)
 const HYPHEN_RANGE = new RegExp(String.raw`^${VERSION} - ${VERSION}$`)
 const ALIAS = /^npm:((?:@[^@/\s]+\/)?[^@/\s]+)@(.+)$/
@@ -30,7 +38,8 @@ function isRange(spec) {
   return spec.split('||').every((set) => {
     const trimmed = set.trim()
     if (HYPHEN_RANGE.test(trimmed)) return true
-    const comparators = trimmed.split(/\s+/)
+    // npm accepts a space between the operator and the version.
+    const comparators = trimmed.replace(/([<>]=?|=|\^|~)\s+/g, '$1').split(/\s+/)
     return trimmed !== '' && comparators.every((comparator) => COMPARATOR.test(comparator))
   })
 }
@@ -117,8 +126,9 @@ function checkPackageJsonChange(baseText, nextText) {
   }
 
   for (const section of SECTIONS) {
-    const before = base[section] ?? {}
-    const after = next[section] ?? {}
+    // Only a missing section counts as empty. null is not an object.
+    const before = Object.hasOwn(base, section) ? base[section] : {}
+    const after = Object.hasOwn(next, section) ? next[section] : {}
     if (!isPlainObject(before)) {
       problems.push(`\`${section}\` var ikke et objekt fra før`)
       continue
@@ -157,8 +167,9 @@ function lockfileFor(fileNames) {
     return { tool: null, lockfile: null, problem: `workflowen kan ikke oppdatere ${unsupported.join(', ')}` }
   }
   if (supported.length > 1) return { tool: null, lockfile: null, problem: `repoet har flere lockfiler: ${supported.join(', ')}` }
-  const [lockfile = null] = supported
-  return { tool: lockfile ? LOCKFILES[lockfile] : null, lockfile, problem: null }
+  const [lockfile] = supported
+  if (!lockfile) return { tool: null, lockfile: null, problem: 'repoet har ingen pnpm-lock.yaml eller package-lock.json som workflowen kan oppdatere' }
+  return { tool: LOCKFILES[lockfile], lockfile, problem: null }
 }
 
 // node package-json.js <base package.json> <new package.json> <repository root>

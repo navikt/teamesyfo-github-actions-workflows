@@ -213,9 +213,11 @@ jobs:
         run: 'echo "Validert head: ${{ needs.pre_activation.outputs.head_sha }}"'
   # Stopper pushen hvis agenten har endret package.json på en måte som ikke er
   # tillatt. Agenten får bare fjerne avhengigheter, eller gi en avhengighet som
-  # finnes fra før en ny versjon fra registryet. safe_outputs bruker bundelen
-  # når den finnes, ellers patchen, så jobben leser package.json på samme måte.
-  # Kontrollen kommer fra commiten som velgeren kjører fra, ikke fra PR-en.
+  # finnes fra før en ny versjon fra registryet. safe_outputs pusher bundelen
+  # når den finnes, ellers patchen. Jobben bruker begge med git på den
+  # validerte commiten og kontrollerer package.json i hvert resultat. Kan en av
+  # dem ikke brukes, stopper pushen. Kontrollen kommer fra commiten som
+  # velgeren kjører fra, ikke fra PR-en.
   package_guard:
     needs: [pre_activation, activation, agent, detection]
     runs-on: ubuntu-latest
@@ -223,7 +225,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      reason: ${{ steps.check.outputs.reason || steps.pin.outputs.reason }}
+      reason: ${{ steps.check.outputs.reason || steps.pin.outputs.reason || steps.apply.outputs.reason }}
     steps:
       - name: Hent agentens endringer
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -245,39 +247,41 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
+          stop() {
+            echo "reason=$1" >> "$GITHUB_OUTPUT"
+            echo "::error::$1"
+            exit 1
+          }
           bundles=(/tmp/copilot-fix-agent/aw-*.bundle)
           patches=(/tmp/copilot-fix-agent/aw-*.patch)
           if [ ${#bundles[@]} -gt 1 ] || [ ${#patches[@]} -gt 1 ]; then
-            echo "::error::Agenten har laget mer enn én bundle eller patch."
-            exit 1
+            stop "agenten har laget mer enn én bundle eller patch"
           fi
-          git show HEAD:package.json > /tmp/copilot-fix-base.json 2>/dev/null || rm -f /tmp/copilot-fix-base.json
-          touched=false
-          tip=
-          if [ ${#patches[@]} -eq 1 ] && grep -qE '^diff --git (a/package\.json |.* b/package\.json$)' "${patches[0]}"; then
-            touched=true
-          fi
+          base=$(git rev-parse HEAD)
+          git show "$base:package.json" > /tmp/copilot-fix-base.json 2>/dev/null || rm -f /tmp/copilot-fix-base.json
+          # Én linje per transport: navn og commit etter agentens endringer.
+          : > /tmp/copilot-fix-tips
           if [ ${#bundles[@]} -eq 1 ]; then
-            if heads=$(git bundle unbundle "${bundles[0]}"); then
-              tip=$(printf '%s\n' "$heads" | awk -v ref="refs/heads/$HEAD_REF" '$2 == ref { print $1 }')
-            fi
-            if [ -z "$tip" ]; then
-              echo "::warning::Fant ikke branchen i bundelen fra agenten."
-            elif ! git diff --quiet HEAD "$tip" -- package.json; then
+            heads=$(git bundle unbundle "${bundles[0]}") || stop "bundelen fra agenten kunne ikke leses"
+            tip=$(printf '%s\n' "$heads" | awk -v ref="refs/heads/$HEAD_REF" '$2 == ref { print $1 }')
+            [ -n "$tip" ] || stop "bundelen fra agenten har ikke branchen $HEAD_REF"
+            echo "bundle $tip" >> /tmp/copilot-fix-tips
+          fi
+          # safe_outputs pusher ikke en tom patch eller en patch med feilmelding.
+          if [ ${#patches[@]} -eq 1 ] && [ -s "${patches[0]}" ] && ! grep -q 'Failed to generate patch' "${patches[0]}"; then
+            git -c user.name=copilot-fix -c user.email=copilot-fix@users.noreply.github.com \
+              am --quiet "${patches[0]}" || stop "patchen fra agenten kunne ikke brukes på den validerte commiten"
+            echo "patch $(git rev-parse HEAD)" >> /tmp/copilot-fix-tips
+          fi
+          touched=false
+          while read -r transport tip; do
+            if ! git diff --quiet "$base" "$tip" -- package.json; then
               touched=true
             fi
-          fi
+            git show "$tip:package.json" > "/tmp/copilot-fix-next-$transport.json" 2>/dev/null \
+              || rm -f "/tmp/copilot-fix-next-$transport.json"
+          done < /tmp/copilot-fix-tips
           echo "touched=$touched" >> "$GITHUB_OUTPUT"
-          [ "$touched" = true ] || exit 0
-          if [ -z "$tip" ]; then
-            if [ ${#bundles[@]} -eq 1 ]; then
-              echo "::error::Patchen endrer package.json, men bundelen kunne ikke leses."
-              exit 1
-            fi
-            git -c user.name=copilot-fix -c user.email=copilot-fix@users.noreply.github.com am --quiet "${patches[0]}"
-            tip=$(git rev-parse HEAD)
-          fi
-          git show "$tip:package.json" > /tmp/copilot-fix-next.json 2>/dev/null || rm -f /tmp/copilot-fix-next.json
       - name: Kontroller at velgeren er pinnet til en commit
         id: pin
         if: steps.apply.outputs.touched == 'true'
@@ -300,7 +304,13 @@ jobs:
       - name: Kontroller package.json
         id: check
         if: steps.apply.outputs.touched == 'true'
-        run: node copilot-fix-tools/actions/dependabot-automerge/copilot-fix/package-json.js /tmp/copilot-fix-base.json /tmp/copilot-fix-next.json pr
+        run: |
+          set -euo pipefail
+          while read -r transport _; do
+            echo "Kontrollerer package.json fra $transport."
+            node copilot-fix-tools/actions/dependabot-automerge/copilot-fix/package-json.js \
+              /tmp/copilot-fix-base.json "/tmp/copilot-fix-next-$transport.json" pr
+          done < /tmp/copilot-fix-tips
   # Stopper pushen hvis PR-en har fått en ny commit etter at agenten startet.
   head_guard:
     needs: [pre_activation, activation, agent, detection, package_guard]
@@ -322,9 +332,11 @@ jobs:
             exit 1
           fi
   # Kontrollerer package.json i den pushede commiten på nytt, og lager en ny
-  # lockfil når agenten har endret package.json. Jobben kan ikke skrive til
-  # repoet, og installerer ingenting: bare lockfila, uten install-skript.
-  # status er unchanged, rejected, unsupported, lockfile eller current.
+  # lockfil når agenten har endret package.json. Lockfila lages på den
+  # validerte commiten med bare agentens package.json lagt oppå, så ingen
+  # annen fil fra agenten kan påvirke pakkebehandleren. Jobben kan ikke skrive
+  # til repoet, og installerer ingenting: bare lockfila, uten install-skript.
+  # status er unchanged, rejected, lockfile eller current.
   lockfile:
     needs: [pre_activation, activation, safe_outputs]
     if: ${{ !cancelled() && needs.safe_outputs.outputs.push_commit_sha != '' }}
@@ -395,7 +407,6 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-      # pnpm bruker frozen-lockfile i CI, så det må slås av eksplisitt.
       - name: Lag ny lockfil
         id: regenerate
         if: steps.check.outputs.allowed == 'true' && steps.check.outputs.lockfile != ''
@@ -403,28 +414,14 @@ jobs:
           NPM_AUTH_TOKEN: ${{ github.token }}
           TOOL: ${{ steps.check.outputs.tool }}
           LOCKFILE: ${{ steps.check.outputs.lockfile }}
+          VALIDATED_SHA: ${{ needs.pre_activation.outputs.head_sha }}
+          PUSHED_SHA: ${{ needs.safe_outputs.outputs.push_commit_sha }}
         working-directory: pr
         run: |
           set -euo pipefail
-          case "$TOOL" in
-            pnpm)
-              corepack enable
-              pnpm install --lockfile-only --ignore-scripts --no-frozen-lockfile
-              ;;
-            npm) npm install --package-lock-only --ignore-scripts --no-audit --no-fund ;;
-            *) echo "::error::Ukjent verktøy: $TOOL"; exit 1 ;;
-          esac
-          changes=$(git status --porcelain --untracked-files=all)
-          if [ -z "$changes" ]; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ "$changes" != " M $LOCKFILE" ]; then
-            echo "::error::$TOOL endret andre filer enn $LOCKFILE:"
-            printf '%s\n' "$changes"
-            exit 1
-          fi
-          echo "changed=true" >> "$GITHUB_OUTPUT"
+          git checkout --quiet --detach "$VALIDATED_SHA"
+          git show "$PUSHED_SHA:package.json" > package.json
+          bash ../copilot-fix-tools/actions/dependabot-automerge/copilot-fix/lockfile.sh "$TOOL" "$LOCKFILE"
       - name: Last opp lockfila
         if: steps.regenerate.outputs.changed == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -443,8 +440,7 @@ jobs:
           REGENERATED: ${{ steps.regenerate.outputs.changed }}
         run: |
           if [ "$CHANGED" != true ]; then status=unchanged
-          elif [ "$ALLOWED" != true ]; then status=rejected
-          elif [ -z "$LOCKFILE" ]; then status=unsupported
+          elif [ "$ALLOWED" != true ] || [ -z "$LOCKFILE" ]; then status=rejected
           elif [ "$REGENERATED" = true ]; then status=lockfile
           else status=current
           fi
@@ -452,7 +448,8 @@ jobs:
           echo "package.json: $status"
   # Pusher den nye lockfila, eller tilbakestiller agentens push når package.json
   # i den pushede commiten ble avvist. Begge deler er en ny commit oppå
-  # agentens commit, så pushen feiler hvis branchen har flyttet seg. Jobben
+  # agentens commit. Pushen krever at branchen fortsatt peker på agentens
+  # commit, så den feiler hvis branchen har flyttet seg, også bakover. Jobben
   # kjører ingen kode fra PR-en.
   lockfile_push:
     needs: [pre_activation, activation, safe_outputs, lockfile]
@@ -494,7 +491,17 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if [ "$STATUS" = rejected ]; then
-            # Samme innhold som den validerte commiten.
+            # Tilbakestillingen tar innholdet fra den validerte commiten. Det
+            # er bare riktig når alt mellom den og agentens push er agentens
+            # egne commits, uten merger.
+            git merge-base --is-ancestor "$VALIDATED_SHA" "$PUSHED_SHA" \
+              || { echo "::error::$VALIDATED_SHA er ikke en forelder til $PUSHED_SHA."; exit 1; }
+            others=$(git log --format='%an' --no-merges "$VALIDATED_SHA..$PUSHED_SHA" | grep -vx 'github-actions\[bot\]' || true)
+            merges=$(git rev-list --merges "$VALIDATED_SHA..$PUSHED_SHA")
+            if [ -n "$others" ] || [ -n "$merges" ]; then
+              echo "::error::Commitene mellom $VALIDATED_SHA og $PUSHED_SHA er ikke bare agentens."
+              exit 1
+            fi
             commit=$(git commit-tree "$VALIDATED_SHA^{tree}" -p "$PUSHED_SHA" \
               -m "Tilbakestill Copilots endringer" \
               -m "package.json i $PUSHED_SHA har endringer som ikke er tillatt.")
@@ -520,7 +527,8 @@ jobs:
           header=$(printf 'x-access-token:%s' "$GIT_TOKEN" | base64 -w 0)
           echo "::add-mask::$header"
           git -c "http.https://github.com/.extraheader=Authorization: Basic $header" \
-            push "https://github.com/$REPO.git" "$commit:refs/heads/$HEAD_REF"
+            push --force-with-lease="refs/heads/$HEAD_REF:$PUSHED_SHA" \
+            "https://github.com/$REPO.git" "$commit:refs/heads/$HEAD_REF"
           echo "head_sha=$commit" >> "$GITHUB_OUTPUT"
   # CI lytter på ready_for_review i repoer med ci-start: ready-for-review.
   # GitHub krever contents: write for å gjøre en PR om til draft. Jobben sjekker

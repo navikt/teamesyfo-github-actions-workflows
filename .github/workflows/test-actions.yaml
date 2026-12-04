@@ -34,6 +34,10 @@ jobs:
       - name: Test gradle-constraint-check
         run: node --test actions/gradle-constraint-check/constraint-check.test.js
 
+      # Uses the public npm registry.
+      - name: Test the lockfile update in copilot-fix
+        run: bash actions/dependabot-automerge/copilot-fix/lockfile.test.sh
+
   gradle-constraint-check:
     name: Gradle constraint check fixture
     runs-on: ubuntu-latest
