@@ -41,12 +41,12 @@ module SharedFiles
   class Error < StandardError; end
 
   # rule names the broken rule. message may quote the repository's files, so
-  # it is shown only for public repositories.
+  # it is shown only outside GitHub Actions.
   Violation = Struct.new(:rule, :message)
 
   # The default branch, the commit it pointed to when it was read, and the
   # files at that commit that the checks need.
-  Snapshot = Struct.new(:branch, :sha, :files, :public)
+  Snapshot = Struct.new(:branch, :sha, :files)
 
   module_function
 
@@ -95,12 +95,16 @@ module SharedFiles
     [Violation.new("dependabot-types-node", "#{code(path)} kan ikke leses som YAML.")]
   end
 
+  # Every rule for @types/node must have update-types as a list when the key
+  # is there, and at least one of them must cover major updates.
   def ignores_types_node_major?(update)
-    Array(update["ignore"]).any? do |rule|
-      next false unless rule.is_a?(Hash) && File.fnmatch(rule["dependency-name"].to_s, TYPES_NODE)
+    rules = Array(update["ignore"]).select do |rule|
+      rule.is_a?(Hash) && File.fnmatch(rule["dependency-name"].to_s, TYPES_NODE)
+    end
+    return false if rules.any? { |rule| rule.key?("update-types") && !rule["update-types"].is_a?(Array) }
 
-      types = rule["update-types"]
-      (!rule.key?("update-types") && !rule.key?("versions")) || (types.is_a?(Array) && types.include?(SEMVER_MAJOR))
+    rules.any? do |rule|
+      (!rule.key?("update-types") && !rule.key?("versions")) || rule["update-types"].include?(SEMVER_MAJOR)
     end
   end
 
@@ -301,7 +305,7 @@ module SharedFiles
     managed_entry(entries)
     blobs = entries.select { |entry| entry["type"] == "blob" && wanted?(entry["path"]) }
     files = blobs.map { |entry| [entry["path"], decode(github.get("#{repo}/git/blobs/#{entry['sha']}"))] }.to_h
-    Snapshot.new(branch, sha, files, info["visibility"] == "public" && info["private"] == false)
+    Snapshot.new(branch, sha, files)
   end
 
   # Returns the tree entry of the managed file, or nil when the path is free.
@@ -459,13 +463,15 @@ module SharedFiles
     end
 
     # True when the pull request is the only open one from the branch, still
-    # belongs to the rollout and has head as its head commit.
+    # belongs to the rollout and has head as its head commit. The pull
+    # requests are read last, so a push during the other reads is seen.
     def sole_owned_pull?(repo, name, number, base, head)
+      return false unless only_managed_file?(@github.get("#{repo}/compare/#{SharedFiles.escape_path(base)}...#{head}"))
+      return false unless SharedFiles.hash_dig(@github.get(repo), "default_branch") == base
+
       pulls = open_pulls(repo)
       pulls.length == 1 && pulls.first["number"] == number && owned_pull?(pulls.first, name, base) &&
-        SharedFiles.hash_dig(pulls.first, "head", "sha") == head &&
-        SharedFiles.hash_dig(@github.get(repo), "default_branch") == base &&
-        only_managed_file?(@github.get("#{repo}/compare/#{SharedFiles.escape_path(base)}...#{head}"))
+        SharedFiles.hash_dig(pulls.first, "head", "sha") == head
     end
 
     # GitHub lists at most 300 files in a comparison, so a longer list is
@@ -556,7 +562,10 @@ module SharedFiles
 
   # The output goes to the log and job summary of a public repository, so a
   # repository that is not public gets only the names of the broken rules.
-  def check(github, names, template: self.template)
+  # The log and job summary in GitHub Actions are public, and a repository can
+  # change visibility while it is read, so a run in Actions shows only the
+  # names of the broken rules. A local run shows the details.
+  def check(github, names, template: self.template, details: !ENV.key?("GITHUB_ACTIONS"))
     failed = false
     lines = ["## Delte filer", ""]
     names.each do |name|
@@ -564,10 +573,10 @@ module SharedFiles
         snapshot = fetch_snapshot(github, name)
         found = violations(snapshot.files, template: template)
         lines << (found.empty? ? "- ✅ #{name}" : "- ❌ #{name}")
-        if snapshot.public
+        if details
           found.each { |violation| lines << "  - #{violation.message}" }
         else
-          found.map(&:rule).uniq.each { |rule| lines << "  - regel `#{rule}` (detaljer vises ikke for repoer som ikke er offentlige)" }
+          found.map(&:rule).uniq.each { |rule| lines << "  - regel `#{rule}`" }
         end
         failed ||= found.any?
       rescue Error => e

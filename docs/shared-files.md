@@ -10,7 +10,7 @@ Repoene står i [`.github/shared-files.yaml`](../.github/shared-files.yaml).
 |---|---|---|
 | `.github/instructions/dependency-updates.instructions.md` er byte-lik med [`docs/templates/dependency-updates.instructions.md`](templates/dependency-updates.instructions.md). | Alle repoene. | Utrullingen |
 | `biome.json` har `!**/*.md` i `files.includes`, eller `markdown.formatter.enabled: false`. Biome 2.6 formaterer Markdown og gjør `*` i frontmatter-globber om til `_`, slik at `**/*.gradle.kts` blir `**/_.gradle.kts`. | Repoer med `biome.json` eller `biome.jsonc`. | Repoet selv |
-| Hver `npm`-oppdatering i `dependabot.yml` ignorerer major-versjoner av `@types/node`, med en liste `update-types: ["version-update:semver-major"]`, eller uten nøklene `update-types` og `versions`. | Repoer med npm i Dependabot. | Repoet selv |
+| Hver `npm`-oppdatering i `dependabot.yml` ignorerer major-versjoner av `@types/node`, med en liste `update-types: ["version-update:semver-major"]`, eller uten nøklene `update-types` og `versions`. Alle ignore-regler for `@types/node` med `update-types` må ha en liste. | Repoer med npm i Dependabot. | Repoet selv |
 | Hver `.github/instructions/**/*.instructions.md` har `applyTo`. Ingen glob, og ingen variant av en glob med `{a,b}`, er tom, har `\` eller har en del som begynner med `_.`. En glob med mer enn 1000 varianter eller klammer som ikke går opp, regnes som ugyldig. | Alle repoene. | Repoet selv |
 
 Copilot code review leser bare instruksjonene i repoet til PR-en, fra head-branchen. Derfor må filen ligge i hvert repo, og den kan ikke arves fra et annet repo eller fra organisasjonen.
@@ -25,7 +25,7 @@ Ikke rediger `dependency-updates.instructions.md` i et repo. Avvikssjekken melde
 
 Med lese-appen leser jobben med et token som bare har `contents: read`. Uten den bruker jobben `GITHUB_TOKEN`, som bare kan lese offentlige repoer. Interne repoer, for eksempel `esyfo-mcp`, blir da meldt som at de ikke kunne sjekkes. Jobben får aldri nøkkelen til appen som kan skrive.
 
-Loggen og job summary i dette repoet er offentlige. For et repo som ikke er offentlig, viser sjekken derfor bare navnene på reglene som brytes (`managed-file`, `biome-markdown`, `dependabot-types-node`, `apply-to`), ikke stier eller innhold. Også lokalt vises bare regelnavnene. Se filene i repoet for detaljer. Feil fra GitHub-API-et viser bare metode og HTTP-status, ikke stien.
+Loggen og job summary i dette repoet er offentlige, og et repo kan bytte synlighet mens det leses. I GitHub Actions viser sjekken derfor bare navnene på reglene som brytes (`managed-file`, `biome-markdown`, `dependabot-types-node`, `apply-to`), ikke stier eller innhold, for alle repoer. Kjør sjekken lokalt for å se detaljene. Se [Kjøre lokalt](#kjøre-lokalt). Feil fra GitHub-API-et viser bare metode og HTTP-status, ikke stien.
 
 Et arkivert repo som fortsatt står i manifestet, får sjekken til å feile. Fjern det fra manifestet. Det samme gjelder når `dependency-updates.instructions.md` er en mappe, en symlenke eller noe annet enn en vanlig fil.
 

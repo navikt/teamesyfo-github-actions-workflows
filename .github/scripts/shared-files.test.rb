@@ -182,6 +182,7 @@ class SharedFilesViolationsTest < Minitest::Test
       "no ignore" => [npm.call(nil), [missing]],
       "other ignore" => [npm.call([{ "dependency-name" => "react" }]), [missing]],
       "blank update-types" => [npm.call([major.merge("update-types" => nil)]), [missing]],
+      "valid and malformed" => [npm.call([major, major.merge("update-types" => "version-update:semver-major")]), [missing]],
       "major as a string" => [npm.call([major.merge("update-types" => "version-update:semver-major")]), [missing]],
       "minor only" => [npm.call([major.merge("update-types" => ["version-update:semver-minor"])]), [missing]],
       "major" => [npm.call([major]), []],
@@ -223,7 +224,7 @@ end
 class SharedFilesCheckTest < Minitest::Test
   TEMPLATE = "---\napplyTo: \"**/package.json\"\n---\n"
 
-  def test_only_public_repositories_show_details
+  def test_only_a_local_run_shows_details
     files = {
       SharedFiles::TARGET => TEMPLATE,
       ".github/instructions/hemmelig.instructions.md" => "---\napplyTo: \"**/_.hemmelig\"\n---\n",
@@ -231,14 +232,14 @@ class SharedFilesCheckTest < Minitest::Test
     }
     github = FakeGitHub.new(repository_responses("open", files).merge(repository_responses("closed", files, visibility: "internal")))
 
-    out, = capture_io { assert_equal 1, SharedFiles.check(github, %w[open closed], template: TEMPLATE) }
+    local, = capture_io { assert_equal 1, SharedFiles.check(github, %w[open closed], template: TEMPLATE, details: true) }
+    actions, = capture_io { assert_equal 1, SharedFiles.check(github, %w[open closed], template: TEMPLATE, details: false) }
 
-    open_part, closed_part = out.split("- ❌ closed")
-    assert_includes open_part, "`**/_.hemmelig`"
-    assert_includes open_part, "`/hemmelig`"
-    refute_includes closed_part, "hemmelig"
-    assert_includes closed_part, "regel `apply-to`"
-    assert_includes closed_part, "regel `dependabot-types-node`"
+    assert_includes local, "`**/_.hemmelig`"
+    assert_includes local, "`/hemmelig`"
+    refute_includes actions, "hemmelig"
+    assert_includes actions, "regel `apply-to`"
+    assert_includes actions, "regel `dependabot-types-node`"
   end
 
   def test_a_repository_that_cannot_be_checked_does_not_stop_the_others
@@ -264,7 +265,7 @@ class SharedFilesCheckTest < Minitest::Test
     github = FakeGitHub.new(repository_responses("open", files))
     Tempfile.create("summary") do |summary|
       ENV["GITHUB_STEP_SUMMARY"] = summary.path
-      out, = capture_io { SharedFiles.check(github, %w[open], template: TEMPLATE) }
+      out, = capture_io { SharedFiles.check(github, %w[open], template: TEMPLATE, details: true) }
       [out, File.read(summary.path)].each do |text|
         refute_includes text.lines.map(&:strip), "- ✅ fake`.instructions.md`: ugyldige globber i `applyTo`: `**/_.x`."
         assert_includes text, "`.github/instructions/x\\u000a- ✅ fake\\u0060.instructions.md`"
@@ -554,6 +555,15 @@ class SharedFilesRolloutTest < Minitest::Test
     error = assert_raises(SharedFiles::Error) { rollout(github) }
     assert_match(/default-branchen heter/, error.message)
     assert_empty github.writes
+  end
+
+  def test_a_push_during_the_final_check_is_reported
+    github = repository("# Old\n", pull: pull, pull_content: "# Older\n")
+    github.after_get do |path|
+      github.refs[BRANCH] = "intruder" if path == "#{REPO}/compare/main...new2" && calls(github).map(&:first).include?("PATCH")
+    end
+    error = assert_raises(SharedFiles::Error) { rollout(github) }
+    assert_match(/Sjekk branchen og PR-ene manuelt/, error.message)
   end
 
   def test_a_branch_shared_by_several_pull_requests_is_never_changed
