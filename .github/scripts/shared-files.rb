@@ -100,7 +100,7 @@ module SharedFiles
       next false unless rule.is_a?(Hash) && File.fnmatch(rule["dependency-name"].to_s, TYPES_NODE)
 
       types = rule["update-types"]
-      (types.nil? && rule["versions"].nil?) || Array(types).include?(SEMVER_MAJOR)
+      (types.nil? && rule["versions"].nil?) || (types.is_a?(Array) && types.include?(SEMVER_MAJOR))
     end
   end
 
@@ -327,7 +327,7 @@ module SharedFiles
       snapshot = SharedFiles.fetch_snapshot(@github, name)
       return "à jour" unless SharedFiles.managed_file_violation(snapshot.files, template: @template)
 
-      pulls = Array(@github.get("#{repo}/pulls?state=open&head=#{OWNER}:#{SharedFiles.escape(ROLLOUT_BRANCH)}"))
+      pulls = open_pulls(repo)
       # A commit on the branch would change every pull request from it.
       raise Error, "flere åpne PR-er bruker #{ROLLOUT_BRANCH}. Rydd opp manuelt." if pulls.length > 1
       return update_pull(repo, name, pulls.first, snapshot.branch, apply) if pulls.any?
@@ -349,6 +349,7 @@ module SharedFiles
       unless only_managed_file?(@github.get("#{repo}/compare/#{base_sha}...#{commit}"))
         raise Error, "den nye commiten endrer mer enn #{TARGET}, så branchen er ikke endret"
       end
+      raise Error, "en PR fra #{ROLLOUT_BRANCH} ble åpnet, så branchen er ikke endret. Rydd opp manuelt." if open_pulls(repo).any?
       if existing
         move_branch(repo, commit)
       else
@@ -367,6 +368,9 @@ module SharedFiles
         end
         raise Error, "branchen #{ROLLOUT_BRANCH} endret seg mens PR-en ble åpnet, så PR-en er lukket. Rydd opp manuelt."
       end
+      unless open_pulls(repo).map { |open| open["number"] } == [created["number"]]
+        raise Error, "flere PR-er fra #{ROLLOUT_BRANCH} ble åpnet samtidig. Sjekk branchen og PR-ene manuelt."
+      end
       "åpnet PR"
     end
 
@@ -378,9 +382,7 @@ module SharedFiles
     # nothing but the managed file, whoever made its commits.
     def update_pull(repo, name, pull, base, apply)
       head = SharedFiles.hash_dig(pull, "head", "sha").to_s
-      owned = SharedFiles.hash_dig(pull, "user", "login") == @app_login &&
-              SharedFiles.hash_dig(pull, "base", "ref") == base &&
-              SharedFiles.hash_dig(pull, "head", "repo", "full_name") == "#{OWNER}/#{name}" &&
+      owned = owned_pull?(pull, name, base) &&
               only_managed_file?(@github.get("#{repo}/compare/#{SharedFiles.escape(base)}...#{head}"))
       raise Error, "den åpne PR-en fra #{ROLLOUT_BRANCH} er ikke utrullingens. Rydd opp manuelt." unless owned
 
@@ -396,8 +398,34 @@ module SharedFiles
       unless only_managed_file?(@github.get("#{repo}/compare/#{head}...#{commit}"))
         raise Error, "den nye commiten endrer mer enn #{TARGET}, så branchen er ikke endret"
       end
+      # The pull requests can change while the commit is made. GitHub cannot
+      # tie the ref update to them, so they are checked right before it, and
+      # again after it, when a change can only be reported.
+      unless sole_owned_pull?(repo, name, pull, base)
+        raise Error, "PR-ene fra #{ROLLOUT_BRANCH} endret seg, så branchen er ikke endret. Rydd opp manuelt."
+      end
       move_branch(repo, commit)
+      unless sole_owned_pull?(repo, name, pull, base)
+        raise Error, "PR-ene fra #{ROLLOUT_BRANCH} endret seg mens branchen ble oppdatert. Sjekk branchen og PR-ene manuelt."
+      end
       "oppdaterte PR-en"
+    end
+
+    def open_pulls(repo)
+      Array(@github.get("#{repo}/pulls?state=open&head=#{OWNER}:#{SharedFiles.escape(ROLLOUT_BRANCH)}"))
+    end
+
+    def owned_pull?(pull, name, base)
+      SharedFiles.hash_dig(pull, "user", "login") == @app_login &&
+        SharedFiles.hash_dig(pull, "base", "ref") == base &&
+        SharedFiles.hash_dig(pull, "head", "repo", "full_name") == "#{OWNER}/#{name}"
+    end
+
+    # True when the pull request is still the only open one from the branch
+    # and still belongs to the rollout.
+    def sole_owned_pull?(repo, name, pull, base)
+      pulls = open_pulls(repo)
+      pulls.length == 1 && pulls.first["number"] == pull["number"] && owned_pull?(pulls.first, name, base)
     end
 
     # GitHub lists at most 300 files in a comparison, so a longer list is

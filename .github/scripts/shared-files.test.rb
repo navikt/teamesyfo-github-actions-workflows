@@ -161,6 +161,7 @@ class SharedFilesViolationsTest < Minitest::Test
     cases = {
       "no ignore" => [npm.call(nil), [missing]],
       "other ignore" => [npm.call([{ "dependency-name" => "react" }]), [missing]],
+      "major as a string" => [npm.call([major.merge("update-types" => "version-update:semver-major")]), [missing]],
       "minor only" => [npm.call([major.merge("update-types" => ["version-update:semver-minor"])]), [missing]],
       "major" => [npm.call([major]), []],
       "every version" => [npm.call([{ "dependency-name" => "@types/node" }]), []],
@@ -332,6 +333,7 @@ class SharedFilesRolloutTest < Minitest::Test
 
   def test_an_outdated_repository_gets_a_pull_request_with_only_the_template
     github = repository("# Old\n")
+    github.after_write { |_method, path| github.responses[PULLS] = [{ "number" => 9 }] if path.end_with?("/pulls") }
     assert_equal "åpnet PR", rollout(github)
 
     assert_equal [%w[POST /git/trees], %w[POST /git/commits], %w[POST /git/refs], %w[POST /pulls]], calls(github)
@@ -364,6 +366,7 @@ class SharedFilesRolloutTest < Minitest::Test
 
   def test_a_leftover_branch_that_main_contains_moves_forward
     github = repository("# Old\n", branch: "old1", compare: compare(ahead_by: 0))
+    github.after_write { |_method, path| github.responses[PULLS] = [{ "number" => 9 }] if path.end_with?("/pulls") }
     assert_equal "åpnet PR", rollout(github)
     assert_equal ["PATCH", "/git/refs/heads/#{BRANCH}"], calls(github)[2]
     assert_equal false, github.writes[2].last.fetch("force")
@@ -396,6 +399,7 @@ class SharedFilesRolloutTest < Minitest::Test
 
   def test_the_commit_is_built_on_the_checked_default_branch
     github = repository("# Old\n")
+    github.after_write { |_method, path| github.responses[PULLS] = [{ "number" => 9 }] if path.end_with?("/pulls") }
     github.after_get do |path|
       github.responses["#{REPO}/git/ref/heads/main"] = { "object" => { "sha" => "zzz" } } if path.include?("/git/trees/")
     end
@@ -423,6 +427,40 @@ class SharedFilesRolloutTest < Minitest::Test
     error = assert_raises(SharedFiles::Error) { rollout(github) }
     assert_match(/ikke en vanlig fil/, error.message)
     assert_empty github.writes
+  end
+
+  def test_pull_requests_that_change_before_the_update_stop_it
+    github = repository("# Old\n", pull: pull, pull_content: "# Older\n")
+    github.after_write { |_method, path| github.responses[PULLS] = [] if path.end_with?("/git/commits") }
+    error = assert_raises(SharedFiles::Error) { rollout(github) }
+    assert_match(/branchen er ikke endret/, error.message)
+    refute_includes calls(github).map(&:first), "PATCH"
+  end
+
+  def test_pull_requests_that_change_during_the_update_are_reported
+    github = repository("# Old\n", pull: pull, pull_content: "# Older\n")
+    github.after_write do |method, _path|
+      github.responses[PULLS] = [pull, pull(user: "someone").merge("number" => 8)] if method == "PATCH"
+    end
+    error = assert_raises(SharedFiles::Error) { rollout(github) }
+    assert_match(/Sjekk branchen og PR-ene manuelt/, error.message)
+  end
+
+  def test_a_pull_request_opened_before_the_branch_is_written_stops_it
+    github = repository("# Old\n")
+    github.after_write { |_method, path| github.responses[PULLS] = [pull(user: "someone")] if path.end_with?("/git/commits") }
+    error = assert_raises(SharedFiles::Error) { rollout(github) }
+    assert_match(/branchen er ikke endret/, error.message)
+    assert_equal [%w[POST /git/trees], %w[POST /git/commits]], calls(github)
+  end
+
+  def test_another_pull_request_opened_with_the_new_one_is_reported
+    github = repository("# Old\n")
+    github.after_write do |_method, path|
+      github.responses[PULLS] = [{ "number" => 9 }, { "number" => 10 }] if path.end_with?("/pulls")
+    end
+    error = assert_raises(SharedFiles::Error) { rollout(github) }
+    assert_match(/Sjekk branchen og PR-ene manuelt/, error.message)
   end
 
   def test_a_branch_shared_by_several_pull_requests_is_never_changed
