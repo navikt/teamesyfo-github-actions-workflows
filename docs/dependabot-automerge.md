@@ -85,6 +85,14 @@ If the workflow cannot add the pull request to the queue after approval, it trie
 
 The `review` job runs on the same triggers as the `automerge` job. It uses only `GITHUB_TOKEN` with `contents: read` and `pull-requests: write`. It needs neither the environment nor the App key, and it never approves.
 
+Set the input `copilot-review: false` to turn the job off. A review that `github-actions[bot]` requests gets no GitHub MCP tools and no web search, so it cannot read the upstream release notes. A repository that runs [dependabot-copilot-fix](dependabot-copilot-fix.md) gets a better analysis from that workflow, and should turn the review off:
+
+```yaml
+    uses: navikt/teamesyfo-github-actions-workflows/.github/workflows/dependabot-automerge-v2.yaml@<full commit SHA> # vX.Y.Z
+    with:
+      copilot-review: false
+```
+
 The job checks every open Dependabot pull request that targets the default branch and is not a draft. It reads the update types from the latest commit by Dependabot in the pull request, and applies the [policy](#policy). A commit that a person pushes on top therefore does not change the result, with one exception: the files of the whole pull request confirm a GitHub Actions update, so a commit on top that changes other files sends a GitHub Actions commit update to review. When the policy does not allow automerge, the job requests a review from Copilot of the head commit. It does not request a review when:
 
 - the policy allows automerge, also when the `automerge` job cannot merge the pull request for another reason, for example because a person has pushed a commit;
