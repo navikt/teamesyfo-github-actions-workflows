@@ -33,6 +33,14 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Select repositories
+        id: select
+        run: |
+          names="$(ruby .github/scripts/shared-files.rb list)"
+          echo "names=$names" >> "$GITHUB_OUTPUT"
+
+      # Only for the repositories in the manifest, also when the App is
+      # installed on more.
       - name: Create a read-only App token
         id: app-token
         if: vars.SHARED_FILES_APP_CLIENT_ID != ''
@@ -41,6 +49,7 @@ jobs:
           client-id: ${{ vars.SHARED_FILES_APP_CLIENT_ID }}
           private-key: ${{ secrets.SHARED_FILES_APP_PRIVATE_KEY }}
           owner: navikt
+          repositories: ${{ steps.select.outputs.names }}
           permission-contents: read
 
       - name: Check repositories

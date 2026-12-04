@@ -197,12 +197,13 @@ module SharedFiles
     URI.encode_www_form_component(ref)
   end
 
-  # Reads the files that the checks need from the default branch. Returns nil
-  # for an archived repository.
+  # Reads the files that the checks need from the default branch. A manifest
+  # entry for an archived repository is an error, because the check could
+  # otherwise never report it.
   def fetch_snapshot(github, name)
     repo = "/repos/#{OWNER}/#{name}"
     info = github.get(repo) or raise Error, "fant ikke repoet, eller tokenet har ikke tilgang"
-    return nil if info["archived"]
+    raise Error, "repoet er arkivert; fjern det fra #{MANIFEST}" if info["archived"]
 
     branch = info.fetch("default_branch")
     tree = github.get("#{repo}/git/trees/#{escape(branch)}?recursive=1")
@@ -215,9 +216,9 @@ module SharedFiles
   end
 
   # Opens or updates one pull request per repository that replaces the managed
-  # file with the template. It writes no other file, and it only reuses a
-  # branch or pull request whose commits all come from the App and change only
-  # the managed file.
+  # file with the template. It writes no other file and never force-pushes:
+  # each write is a commit on the branch tip it has checked, and GitHub rejects
+  # the ref update when the tip has moved since.
   class Rollout
     def initialize(github, template:, source:, app_login:)
       raise Error, "APP_SLUG er tom" if app_login.to_s.empty? || app_login == "[bot]"
@@ -231,7 +232,6 @@ module SharedFiles
     def run(name, apply:)
       repo = "/repos/#{OWNER}/#{name}"
       snapshot = SharedFiles.fetch_snapshot(@github, name)
-      return "arkivert" unless snapshot
       return "à jour" unless SharedFiles.managed_file_violation(snapshot.files, template: @template)
 
       pull = Array(@github.get("#{repo}/pulls?state=open&head=#{OWNER}:#{SharedFiles.escape(ROLLOUT_BRANCH)}")).first
@@ -242,20 +242,22 @@ module SharedFiles
 
       base_sha = base.fetch("object").fetch("sha")
       existing = @github.get("#{repo}/git/ref/heads/#{ROLLOUT_BRANCH}")
-      if existing && !owned_changes?(@github.get("#{repo}/compare/#{base_sha}...#{existing.fetch('object').fetch('sha')}"))
-        raise Error, "branchen #{ROLLOUT_BRANCH} har endringer som ikke kommer fra utrullingen. Rydd opp manuelt."
+      # A leftover branch is reused only when the default branch contains all
+      # of it, so moving it forward loses nothing.
+      if existing
+        compare = @github.get("#{repo}/compare/#{base_sha}...#{existing.fetch('object').fetch('sha')}")
+        unless compare.is_a?(Hash) && compare["ahead_by"] == 0
+          raise Error, "branchen #{ROLLOUT_BRANCH} finnes uten åpen PR og har commits som ikke er i default-branchen. Rydd opp manuelt."
+        end
       end
       return "ville åpnet PR" unless apply
 
-      # The branch has only rollout commits, or none, so resetting it loses
-      # nothing.
+      commit = commit_template(repo, base_sha)
       if existing
-        @github.write("PATCH", "#{repo}/git/refs/heads/#{ROLLOUT_BRANCH}", "sha" => base_sha, "force" => true)
+        move_branch(repo, commit)
       else
-        @github.write("POST", "#{repo}/git/refs", "ref" => "refs/heads/#{ROLLOUT_BRANCH}", "sha" => base_sha)
+        @github.write("POST", "#{repo}/git/refs", "ref" => "refs/heads/#{ROLLOUT_BRANCH}", "sha" => commit)
       end
-      current = branch_file(repo)
-      put_file(repo, current && current["sha"])
       @github.write("POST", "#{repo}/pulls",
                     "title" => title, "head" => ROLLOUT_BRANCH, "base" => snapshot.branch, "body" => body)
       "åpnet PR"
@@ -263,48 +265,51 @@ module SharedFiles
 
     private
 
+    # GitHub authenticates who opened a pull request, but not the author of
+    # its commits. The pull request is reused only when the App opened it and
+    # its net change is the managed file alone, so after the update it changes
+    # nothing but the managed file, whoever made its commits.
     def update_pull(repo, name, pull, base, apply)
       number = pull.fetch("number")
-      unless owned_pull?(repo, name, pull, base)
-        raise Error, "PR ##{number} fra #{ROLLOUT_BRANCH} er ikke utrullingens. Rydd opp manuelt."
-      end
+      head = SharedFiles.hash_dig(pull, "head", "sha").to_s
+      owned = SharedFiles.hash_dig(pull, "user", "login") == @app_login &&
+              SharedFiles.hash_dig(pull, "base", "ref") == base &&
+              SharedFiles.hash_dig(pull, "head", "repo", "full_name") == "#{OWNER}/#{name}" &&
+              only_managed_file?(@github.get("#{repo}/compare/#{SharedFiles.escape(base)}...#{head}"))
+      raise Error, "PR ##{number} fra #{ROLLOUT_BRANCH} er ikke utrullingens. Rydd opp manuelt." unless owned
 
-      current = branch_file(repo)
+      current = @github.get("#{repo}/contents/#{TARGET}?ref=#{head}")
       return "PR ##{number} er allerede à jour" if current && SharedFiles.decode(current) == @template
       return "ville oppdatert PR ##{number}" unless apply
 
-      put_file(repo, current && current["sha"])
+      move_branch(repo, commit_template(repo, head))
       "oppdaterte PR ##{number}"
     end
 
-    def owned_pull?(repo, name, pull, base)
-      SharedFiles.hash_dig(pull, "user", "login") == @app_login &&
-        SharedFiles.hash_dig(pull, "base", "ref") == base &&
-        SharedFiles.hash_dig(pull, "head", "repo", "full_name") == "#{OWNER}/#{name}" &&
-        owned_changes?(@github.get("#{repo}/compare/#{SharedFiles.escape(base)}...#{pull.fetch('head').fetch('sha')}"))
+    # GitHub lists at most 300 files in a comparison, so a longer list is
+    # never accepted.
+    def only_managed_file?(compare)
+      files = compare.is_a?(Hash) ? Array(compare["files"]) : []
+      !files.empty? && files.length < 300 && files.all? { |file| file.is_a?(Hash) && file["filename"] == TARGET }
     end
 
-    # compare is the comparison of the default branch with the rollout
-    # branch. GitHub lists at most 250 commits and 300 files, so a longer
-    # comparison is never treated as owned.
-    def owned_changes?(compare)
-      return false unless compare.is_a?(Hash)
+    # Creates a commit with parent as its only parent, where the managed file
+    # is the template, and returns its SHA.
+    def commit_template(repo, parent)
+      tree = @github.get("#{repo}/git/commits/#{parent}")
+      raise Error, "fant ikke commit" unless tree
 
-      commits = Array(compare["commits"])
-      files = Array(compare["files"])
-      compare["ahead_by"].to_i == commits.length && commits.length <= 250 && files.length < 300 &&
-        commits.all? { |commit| SharedFiles.hash_dig(commit, "author", "login") == @app_login } &&
-        files.all? { |file| file.is_a?(Hash) && file["filename"] == TARGET }
+      new_tree = @github.write("POST", "#{repo}/git/trees",
+                               "base_tree" => tree.fetch("tree").fetch("sha"),
+                               "tree" => [{ "path" => TARGET, "mode" => "100644", "type" => "blob", "content" => @template }])
+      @github.write("POST", "#{repo}/git/commits",
+                    "message" => title, "tree" => new_tree.fetch("sha"), "parents" => [parent]).fetch("sha")
     end
 
-    def branch_file(repo)
-      @github.get("#{repo}/contents/#{TARGET}?ref=#{SharedFiles.escape(ROLLOUT_BRANCH)}")
-    end
-
-    def put_file(repo, sha)
-      body = { "message" => title, "content" => [@template].pack("m0"), "branch" => ROLLOUT_BRANCH }
-      body["sha"] = sha if sha
-      @github.write("PUT", "#{repo}/contents/#{TARGET}", body)
+    # Without force, GitHub only accepts a commit that descends from the
+    # current tip, so a push after the check makes the update fail.
+    def move_branch(repo, commit)
+      @github.write("PATCH", "#{repo}/git/refs/heads/#{ROLLOUT_BRANCH}", "sha" => commit, "force" => false)
     end
 
     def title
@@ -320,16 +325,18 @@ module SharedFiles
     end
   end
 
-  # A minimal GitHub REST client. get returns nil for 404.
+  # A minimal GitHub REST client. get returns nil for 404. Errors name only
+  # the method, because paths can name branches and files of repositories
+  # that are not public, and the errors reach a public log.
   class GitHub
     API = URI("https://api.github.com")
     WRITES = { "POST" => Net::HTTP::Post, "PUT" => Net::HTTP::Put, "PATCH" => Net::HTTP::Patch }.freeze
 
-    def initialize(token)
+    def initialize(token, http: nil)
       raise Error, "GH_TOKEN er tom" if token.to_s.empty?
 
       @token = token
-      @http = Net::HTTP.start(API.host, API.port, use_ssl: true, open_timeout: 10, read_timeout: 30)
+      @http = http || Net::HTTP.start(API.host, API.port, use_ssl: true, open_timeout: 10, read_timeout: 30)
     end
 
     def get(path)
@@ -351,13 +358,13 @@ module SharedFiles
       req["Content-Type"] = "application/json" if req.body
       response = @http.request(req)
       return nil if allow_missing && response.code == "404"
-      raise Error, "#{req.method} #{req.path}: HTTP #{response.code}" unless response.code.start_with?("2")
+      raise Error, "GitHub #{req.method}: HTTP #{response.code}" unless response.code.start_with?("2")
 
       response.body.to_s.empty? ? {} : JSON.parse(response.body)
     rescue JSON::ParserError
-      raise Error, "#{req.method} #{req.path}: svaret er ikke JSON"
+      raise Error, "GitHub #{req.method}: svaret er ikke JSON"
     rescue IOError, SystemCallError, Timeout::Error, OpenSSL::SSL::SSLError => e
-      raise Error, "#{req.method} #{req.path}: #{e.class}"
+      raise Error, "GitHub #{req.method}: #{e.class}"
     end
   end
 
@@ -371,11 +378,6 @@ module SharedFiles
     names.each do |name|
       begin
         snapshot = fetch_snapshot(github, name)
-        if snapshot.nil?
-          lines << "- ⏭️ #{name} er arkivert"
-          next
-        end
-
         found = violations(snapshot.files, template: template)
         lines << (found.empty? ? "- ✅ #{name}" : "- ❌ #{name}")
         if snapshot.public

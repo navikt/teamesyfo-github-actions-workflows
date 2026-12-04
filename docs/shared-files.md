@@ -25,7 +25,9 @@ Ikke rediger `dependency-updates.instructions.md` i et repo. Avvikssjekken melde
 
 Med GitHub-appen leser jobben med et token som bare har `contents: read`. Uten appen bruker den `GITHUB_TOKEN`, som bare kan lese offentlige repoer. Interne repoer, for eksempel `esyfo-mcp`, blir da meldt som at de ikke kunne sjekkes.
 
-Loggen og job summary i dette repoet er offentlige. For et repo som ikke er offentlig, viser sjekken derfor bare navnene på reglene som brytes (`managed-file`, `biome-markdown`, `dependabot-types-node`, `apply-to`), ikke stier eller innhold. Kjør sjekken lokalt for å se detaljene.
+Loggen og job summary i dette repoet er offentlige. For et repo som ikke er offentlig, viser sjekken derfor bare navnene på reglene som brytes (`managed-file`, `biome-markdown`, `dependabot-types-node`, `apply-to`), ikke stier eller innhold. Også lokalt vises bare regelnavnene. Se filene i repoet for detaljer. Feil fra GitHub-API-et viser bare metode og HTTP-status, ikke stien.
+
+Et arkivert repo som fortsatt står i manifestet, får sjekken til å feile. Fjern det fra manifestet.
 
 ## Utrullingen
 
@@ -34,8 +36,10 @@ Loggen og job summary i dette repoet er offentlige. For et repo som ikke er offe
 - Uten `apply` viser den bare hva den ville gjort, med et token som bare kan lese.
 - `repositories` begrenser kjøringen til noen av repoene i manifestet.
 - For hvert repo der filen avviker eller mangler, åpner den én PR fra branchen `shared-files/dependency-updates-instructions` mot default-branchen. PR-en endrer bare `dependency-updates.instructions.md`.
-- Finnes det en åpen PR fra branchen, legger den en ny commit på den, eller lar den være når den allerede har malen. Uten åpen PR nullstilles branchen til default-branchen før den nye committen.
-- Den gjenbruker eller nullstiller bare en PR eller branch der alle commits er laget av appen og bare endrer `dependency-updates.instructions.md`. PR-en må også være åpnet av appen mot default-branchen. Ellers melder den repoet som feilet og rører ingenting. Da må noen rydde opp i branchen manuelt.
+- Finnes det en åpen PR fra branchen, legger den en ny commit på den, eller lar den være når den allerede har malen. Den gjenbruker bare en PR som appen har åpnet mot default-branchen, og som totalt bare endrer `dependency-updates.instructions.md`.
+- Finnes branchen uten åpen PR, flytter den branchen fram bare når default-branchen allerede inneholder alle commitene på den, for eksempel etter en merge.
+- I alle andre tilfeller melder den repoet som feilet og rører ingenting. Da må noen rydde opp i branchen manuelt.
+- Den force-pusher aldri. Hver commit lages på den tippen den har sjekket, og GitHub avviser oppdateringen hvis noen har pushet i mellomtiden.
 - Den merger aldri, og den retter ikke de andre reglene.
 
 Slik endrer du malen:
@@ -57,9 +61,9 @@ Appeieren kan gjenbruke en eksisterende app, for eksempel `teamesyfo-automerge`,
   - `Metadata`: Read-only. Den er obligatorisk.
 - **Organization permissions:** ingen.
 - **Workflows:** ingen. Utrullingen skriver aldri i `.github/workflows/`.
-- **Installasjon:** på `navikt`, med tilgang til alle repoene i `.github/shared-files.yaml`, også dette repoet. Avvikssjekken melder at et repo uten tilgang ikke kunne sjekkes.
+- **Installasjon:** på `navikt`, med tilgang til alle repoene i `.github/shared-files.yaml`, også dette repoet. Legg et nytt repo til i installasjonen før du legger det i manifestet.
 
-Tokenet som jobbene lager, har bare de tilgangene jobben trenger. Avvikssjekken har `contents: read`. Utrullingen har `contents: read` og `pull-requests: read` i en tørrkjøring og `contents: write` og `pull-requests: write` med `apply`, og bare for repoene den kjører for. Mangler appen tilgang til ett av dem, feiler utrullingen før den skriver noe.
+Tokenet som jobbene lager, har bare de tilgangene jobben trenger, og bare for repoene i manifestet, også når appen er installert på flere. Avvikssjekken har `contents: read`. Utrullingen har `contents: read` og `pull-requests: read` i en tørrkjøring og `contents: write` og `pull-requests: write` med `apply`, og bare for repoene den kjører for. Mangler appen tilgang til ett av repoene, feiler jobben når den lager tokenet, før den leser eller skriver noe.
 
 I dette repoet:
 
@@ -75,4 +79,4 @@ GH_TOKEN=$(gh auth token) ruby .github/scripts/shared-files.rb check
 GH_TOKEN=$(gh auth token) APP_SLUG=<appens slug> ruby .github/scripts/shared-files.rb rollout --repositories bro-frontend
 ```
 
-`rollout` skriver bare med `--apply`. `APP_SLUG` sier hvilken app som eier utrullingens PR-er og commits.
+`rollout` skriver bare med `--apply`. `APP_SLUG` sier hvilken app som eier utrullingens PR-er.
