@@ -121,7 +121,7 @@ jobs:
     needs: [test-and-verify, build-demo]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: gacts/github-slug@c29c0ddd888a1703a6fc06c55a5f6ddd7beae490 # v1
+      - uses: gacts/github-slug@90cb2e060083838484af1bcaffe43131e7462d6d # v1
         id: slug
         with:
           to-slug: ${{ inputs.app }}-${{ github.ref_name }}
