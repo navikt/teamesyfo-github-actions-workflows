@@ -1184,6 +1184,7 @@ describe('selectCopilotFixCandidate', () => {
 
   describe('after an earlier analysis', () => {
     const FIXED = '9'.repeat(40)
+    const RERUN = '7'.repeat(40)
     const lostFixTrigger = 'Dependabot har laget PR-en på nytt uten den tidligere rettelsen'
     // night_validation hands the head after the agent's push to the validation.
     const assessment = (initial, final) => ({
@@ -1191,8 +1192,13 @@ describe('selectCopilotFixCandidate', () => {
       user: { login: ACTIONS },
       body: `### Analyse\n\n<!-- dependency-validation 500 ${final} ready -->\n\n<!-- copilot-fix-head ${initial} -->`,
     })
-    const recreated = (final) =>
-      analysed(OLDER, { draft: true, pastCommits: [earlierCommit('1.0.1')], issueComments: [assessment(OLDER, final)] })
+    const onTop = (sha, parent) => ({ sha, author: { login: ACTIONS }, parents: [{ sha: parent }], commit: { message: 'Fiks' } })
+    const recreated = (final, initial = OLDER) =>
+      analysed(OLDER, {
+        draft: true,
+        pastCommits: [earlierCommit('1.0.1'), onTop(FIXED, OLDER), onTop(RERUN, FIXED)],
+        issueComments: [assessment(initial, final)],
+      })
 
     it('analyses a recreated draft again when Dependabot replaced the earlier fix', async () => {
       const pull = recreated(FIXED)
@@ -1205,6 +1211,11 @@ describe('selectCopilotFixCandidate', () => {
         review_id: '',
         previous_fix: `${OLDER}...${FIXED}`,
       })
+    })
+
+    it('finds the whole fix when /copilot-fix analysed a head that already had it', async () => {
+      const { core } = await select([recreated(RERUN, RERUN)])
+      assert.equal(core.outputs.previous_fix, `${OLDER}...${RERUN}`)
     })
 
     it('skips a draft whose analysis pushed nothing when Dependabot rebases the same update', async () => {

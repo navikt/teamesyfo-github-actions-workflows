@@ -786,17 +786,31 @@ function validationHandoff(body) {
   return match && { run: match[1], head: match[2], verdict: match[3] }
 }
 
-// Called for a labelled PR whose commits are all from Dependabot. A fix that
-// the agent pushed is then gone, for example after @dependabot recreate.
-function lostFix(analysis) {
+// Called for a labelled PR whose commits are all from Dependabot. A fix on the
+// head that was sent to validation is then gone, for example after
+// @dependabot recreate. The fix is everything on top of the newest Dependabot
+// commit below that head, also when an earlier /copilot-fix analysed a head
+// that already had a fix. A merge commit or a long history gives no fix, so a
+// change from the default branch is not passed on as the agent's fix.
+const LOST_FIX_DEPTH = 20
+async function lostFix(api, analysis) {
   const handoff = validationHandoff(analysis.body)
-  return handoff && handoff.head !== analysis.sha ? `${analysis.sha}...${handoff.head}` : null
+  if (!handoff) return null
+  let sha = handoff.head
+  for (let depth = 0; depth < LOST_FIX_DEPTH; depth++) {
+    const commit = await getCommitIfExists(api, sha)
+    if (!commit) return null
+    if (commit.author?.login === DEPENDABOT_LOGIN) return sha === handoff.head ? null : `${sha}...${handoff.head}`
+    if (commit.parents?.length !== 1) return null
+    sha = commit.parents[0].sha
+  }
+  return null
 }
 
 async function assessAnalysedPullRequest({ api, head }) {
   const analysis = await latestAnalysis(api)
   if (!analysis || analysis.sha === head.sha) return { reason: 'har allerede etiketten copilot-fix' }
-  const previousFix = lostFix(analysis)
+  const previousFix = await lostFix(api, analysis)
   if (previousFix) return { previousFix }
   const commit = await getCommitIfExists(api, analysis.sha)
   const key = updateKey(parseUpdatedDependencies(head.commit.message))
@@ -815,7 +829,7 @@ async function assessInstructedPullRequest({ api, pull, defaultBranch }) {
   const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number, per_page: 100 })
   if (commits.some((commit) => commit.author?.login !== DEPENDABOT_LOGIN)) return assessment
   const analysis = await latestAnalysis(api)
-  return analysis && analysis.sha !== pull.head.sha ? { ...assessment, previousFix: lostFix(analysis) } : assessment
+  return analysis && analysis.sha !== pull.head.sha ? { ...assessment, previousFix: await lostFix(api, analysis) } : assessment
 }
 
 const RECREATE_COMMAND = '@dependabot recreate'
