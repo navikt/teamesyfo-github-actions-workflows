@@ -667,18 +667,20 @@ async function selectCopilotFixCandidate({ github, context, core, requested, ins
     core.setFailed('pr-number must be a number')
     return
   }
-  const numbers = requested
-    ? [Number(requested)]
-    : (await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', sort: 'created', direction: 'asc', per_page: 100 }))
-        .filter((pull) => pull.user?.login === DEPENDABOT_LOGIN)
-        .map((pull) => pull.number)
+  let numbers = [Number(requested)]
+  if (!requested) {
+    const open = (await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', sort: 'created', direction: 'asc', per_page: 100 }))
+      .filter((pull) => pull.user?.login === DEPENDABOT_LOGIN)
+    await maintainAnalysedPullRequests({ github, core, owner, repo, defaultBranch, pulls: open })
+    numbers = open.map((pull) => pull.number)
+  }
   for (const number of numbers) {
     const api = { github, owner, repo, pull_number: number }
     const { data: pull } = await github.rest.pulls.get({ owner, repo, pull_number: number })
     // A team member asked for this run with /copilot-fix, so the PR qualifies
     // even when the agent has handled it before.
-    const { reason, trigger, detail, reviewId } = instruction
-      ? assessInstructedPullRequest(pull, defaultBranch)
+    const { reason, trigger, detail, reviewId, previousFix } = instruction
+      ? await assessInstructedPullRequest({ api, pull, defaultBranch })
       : await assessCopilotFixCandidate({ api, pull, defaultBranch })
     if (reason) {
       core.info(`PR #${number} hoppes over: ${reason}.`)
@@ -701,13 +703,19 @@ async function selectCopilotFixCandidate({ github, context, core, requested, ins
     core.setOutput('head_sha', pull.head.sha)
     core.setOutput('trigger', trigger)
     core.setOutput('review_id', reviewId ? String(reviewId) : '')
+    if (previousFix) core.setOutput('previous_fix', previousFix)
     return
   }
   core.info('Ingen Dependabot-PR kvalifiserer.')
 }
 
+const LOST_FIX_TRIGGER = 'Dependabot har laget PR-en på nytt uten den tidligere rettelsen'
+
 async function assessCopilotFixCandidate({ api, pull, defaultBranch }) {
-  const reason = copilotFixPullRequestProblem(pull, defaultBranch)
+  // In automatic mode an analysed PR stays a draft until the validation has
+  // passed, so the label decides whether a draft can be analysed again.
+  const labelled = hasCopilotFixLabel(pull)
+  const reason = copilotFixPullRequestProblem(pull, defaultBranch, { allowDraft: labelled })
   if (reason) return { reason }
   const { github, owner, repo, pull_number } = api
   const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number, per_page: 100 })
@@ -718,54 +726,197 @@ async function assessCopilotFixCandidate({ api, pull, defaultBranch }) {
   // checks and reviews below judge a head commit that nobody has checked.
   const head = commits.find((commit) => commit.sha === pull.head.sha)
   if (!head) return { reason: `head-commiten ${pull.head.sha} er ikke blant commitene, PR-en endret seg under valget` }
-  if (pull.labels?.some((label) => label.name === COPILOT_FIX_LABEL)) {
-    const analysedReason = await reasonToSkipAnalysedPullRequest({ api, head })
-    if (analysedReason) return { reason: analysedReason }
+  let previousFix = null
+  if (labelled) {
+    const analysed = await assessAnalysedPullRequest({ api, head })
+    if (analysed.reason) return { reason: analysed.reason }
+    previousFix = analysed.previousFix ?? null
   }
   const checkRuns = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: pull.head.sha, per_page: 100 })
   const redCi = checkRuns.some((run) => RED_CI_CONCLUSIONS.has(run.conclusion))
   const policy = classifyUpdate(parseUpdatedDependencies(head.commit.message), await dependabotEcosystem(api, pull))
-  if (!redCi && policy.automerge) return { reason: `automerge v2 merger oppdateringen selv (${policy.reason})` }
+  if (!redCi && policy.automerge && !previousFix) return { reason: `automerge v2 merger oppdateringen selv (${policy.reason})` }
   const reviewIds = await findCopilotReviewsOfUpdate({ api, pull, head })
   // The trigger goes into the agent's prompt. It is a fixed text, because the
   // policy reason quotes the commit message, which is upstream data.
+  let trigger = 'automerge v2 overlater oppdateringen til et menneske'
+  if (redCi) trigger = 'CI feilet på head-commiten'
+  if (previousFix) trigger = LOST_FIX_TRIGGER
   return {
-    trigger: redCi ? 'CI feilet på head-commiten' : 'automerge v2 overlater oppdateringen til et menneske',
+    trigger,
     detail: policy.reason,
     reviewId: reviewIds.length > 0 ? Math.max(...reviewIds) : null,
+    previousFix,
   }
 }
 
+function hasCopilotFixLabel(pull) {
+  return Boolean(pull.labels?.some((label) => label.name === COPILOT_FIX_LABEL))
+}
+
 // finalize marks the analysis comment with the head it analysed. A PR with the
-// label is analysed again only when Dependabot has changed the update since.
+// label is analysed again only when Dependabot has changed the update since,
+// or when Dependabot has replaced the agent's fix with a commit of its own.
 // Only a marker that is the whole last non-blank line counts, the same rule as
 // in finalize. The agent writes the text above it, so other markers are not trusted.
 const ANALYSED_HEAD = /^<!-- copilot-fix-head ([0-9a-f]{40}) -->$/
+// night_validation writes this line when it hands the assessment to the
+// validation. It removes such lines from the agent's text first.
+const VALIDATION_HANDOFF = /^<!-- dependency-validation ([1-9][0-9]*) ([0-9a-f]{40}) (ready|manual) -->$/
+const GITHUB_ACTIONS_LOGIN = 'github-actions[bot]'
 function lastNonBlankLine(text) {
   return (text ?? '').split('\n').map((line) => line.trim()).filter(Boolean).at(-1)
 }
 
-async function reasonToSkipAnalysedPullRequest({ api, head }) {
-  const { github, owner, repo, pull_number } = api
+// The newest comment from the workflow with a head marker on its last line.
+async function latestAnalysis({ github, owner, repo, pull_number }) {
   const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pull_number, per_page: 100 })
-  const analysed = comments
-    .filter((comment) => comment.user?.login === 'github-actions[bot]')
-    .map((comment) => lastNonBlankLine(comment.body)?.match(ANALYSED_HEAD)?.[1])
-    .filter(Boolean)
+  return comments
+    .filter((comment) => comment.user?.login === GITHUB_ACTIONS_LOGIN)
+    .map((comment) => ({ id: comment.id, body: comment.body ?? '', sha: lastNonBlankLine(comment.body)?.match(ANALYSED_HEAD)?.[1] }))
+    .filter((analysis) => analysis.sha)
     .at(-1)
-  if (!analysed || analysed === head.sha) return 'har allerede etiketten copilot-fix'
-  const commit = await getCommitIfExists(api, analysed)
-  const key = updateKey(parseUpdatedDependencies(head.commit.message))
-  if (commit && key && updateKey(parseUpdatedDependencies(commit.commit.message)) === key) {
-    return 'har allerede etiketten copilot-fix, og Dependabot har ikke endret oppdateringen'
-  }
-  return null
 }
 
-function assessInstructedPullRequest(pull, defaultBranch) {
+// The head that night_validation sent to validation. It differs from the
+// analysed head when the agent pushed a fix.
+function validationHandoff(body) {
+  const lines = body.split('\n').filter((line) => line.startsWith('<!-- dependency-validation '))
+  const match = lines.length === 1 ? lines[0].match(VALIDATION_HANDOFF) : null
+  return match && { run: match[1], head: match[2], verdict: match[3] }
+}
+
+// Called for a labelled PR whose commits are all from Dependabot. A fix that
+// the agent pushed is then gone, for example after @dependabot recreate.
+function lostFix(analysis) {
+  const handoff = validationHandoff(analysis.body)
+  return handoff && handoff.head !== analysis.sha ? `${analysis.sha}...${handoff.head}` : null
+}
+
+async function assessAnalysedPullRequest({ api, head }) {
+  const analysis = await latestAnalysis(api)
+  if (!analysis || analysis.sha === head.sha) return { reason: 'har allerede etiketten copilot-fix' }
+  const previousFix = lostFix(analysis)
+  if (previousFix) return { previousFix }
+  const commit = await getCommitIfExists(api, analysis.sha)
+  const key = updateKey(parseUpdatedDependencies(head.commit.message))
+  if (commit && key && updateKey(parseUpdatedDependencies(commit.commit.message)) === key) {
+    return { reason: 'har allerede etiketten copilot-fix, og Dependabot har ikke endret oppdateringen' }
+  }
+  return {}
+}
+
+async function assessInstructedPullRequest({ api, pull, defaultBranch }) {
   const reason = copilotFixPullRequestProblem(pull, defaultBranch, { allowDraft: true })
   if (reason) return { reason }
-  return { trigger: 'et teammedlem ba om det med /copilot-fix', detail: 'instruks', reviewId: null }
+  const assessment = { trigger: 'et teammedlem ba om det med /copilot-fix', detail: 'instruks', reviewId: null }
+  if (!hasCopilotFixLabel(pull)) return assessment
+  const { github, owner, repo, pull_number } = api
+  const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number, per_page: 100 })
+  if (commits.some((commit) => commit.author?.login !== DEPENDABOT_LOGIN)) return assessment
+  const analysis = await latestAnalysis(api)
+  return analysis && analysis.sha !== pull.head.sha ? { ...assessment, previousFix: lostFix(analysis) } : assessment
+}
+
+const RECREATE_COMMAND = '@dependabot recreate'
+const RECREATE_WAIT_MS = 60 * 60 * 1000
+const VALIDATION_WORKFLOW = 'dependency-validation.yaml'
+const GREEN_CONCLUSIONS = new Set(['success', 'neutral', 'skipped'])
+
+// Runs in the scheduled selection, before any AI. Keeps analysed PRs moving
+// without a new analysis. A failure on one PR is a warning, so it does not stop
+// the selection.
+async function maintainAnalysedPullRequests({ github, core, owner, repo, defaultBranch, pulls }) {
+  for (const listed of pulls.filter(hasCopilotFixLabel)) {
+    const api = { github, owner, repo, pull_number: listed.number }
+    try {
+      const { data: pull } = await github.rest.pulls.get({ owner, repo, pull_number: listed.number })
+      if (copilotFixPullRequestProblem(pull, defaultBranch, { allowDraft: true })) continue
+      if (pull.mergeable_state === 'dirty') await requestRecreate({ api, core, pull, defaultBranch })
+      else if (pull.draft) await validateAgain({ api, core, pull, defaultBranch })
+    } catch (error) {
+      core.warning(`PR #${listed.number}: ${error.message}`)
+    }
+  }
+}
+
+// Dependabot stops rebasing a PR once someone else has pushed to it. After a
+// fix from the agent, a conflict therefore needs a new PR from Dependabot. The
+// selector then analyses it again, with the lost fix as a starting point.
+// Commits from a person are never discarded, unless they are empty.
+async function requestRecreate({ api, core, pull, defaultBranch }) {
+  const { github, owner, repo, pull_number } = api
+  const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number, per_page: 100 })
+  const foreign = commits.filter((commit) => commit.author?.login !== DEPENDABOT_LOGIN)
+  if (foreign.length === 0) return
+  for (const commit of foreign.filter((item) => item.author?.login !== GITHUB_ACTIONS_LOGIN)) {
+    const { data } = await github.rest.repos.getCommit({ owner, repo, ref: commit.sha })
+    if (data.files?.length !== 0) {
+      core.info(`PR #${pull_number} har konflikt og endringer fra et menneske. Ber ikke Dependabot lage den på nytt.`)
+      return
+    }
+  }
+  const head = commits.find((commit) => commit.sha === pull.head.sha)
+  const since = Date.parse(head?.commit?.committer?.date)
+  if (!Number.isFinite(since)) return
+  const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pull_number, per_page: 100 })
+  const own = comments.filter((comment) => comment.user?.login === GITHUB_ACTIONS_LOGIN && Date.parse(comment.created_at) >= since)
+  const requests = own.filter((comment) => comment.body?.trim() === RECREATE_COMMAND)
+  if (requests.length === 0) {
+    await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body: RECREATE_COMMAND })
+    core.info(`PR #${pull_number} har konflikt etter Copilot-rettelsen. Ba Dependabot lage den på nytt.`)
+    return
+  }
+  // Dependabot did not answer the request from the workflow within an hour.
+  // finalize starts the selector again after each analysis, so the hour keeps
+  // a quick rerun from asking a person too early.
+  if (Date.now() - Math.min(...requests.map((comment) => Date.parse(comment.created_at))) < RECREATE_WAIT_MS) return
+  const marker = `<!-- copilot-fix-refresh ${pull.head.sha} -->`
+  if (own.some((comment) => comment.body?.split('\n').includes(marker))) return
+  const body = [
+    marker,
+    `PR-en har konflikt med \`${defaultBranch}\`. Dependabot oppdaterer den ikke selv etter Copilot-rettelsen, og har ikke svart på \`${RECREATE_COMMAND}\` fra workflowen.`,
+    '',
+    `Kommenter \`${RECREATE_COMMAND}\`. Copilot gjør da rettelsen på nytt i neste nattlige kjøring.`,
+  ].join('\n')
+  await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body })
+  core.info(`PR #${pull_number} har fortsatt konflikt. Ba et menneske lage den på nytt.`)
+}
+
+// An assessment that the validation could not confirm because CI was red or
+// still running stays a draft. When every check on the same head has turned
+// green since, the validation runs once more. The report decides as before.
+async function validateAgain({ api, core, pull, defaultBranch }) {
+  const { github, owner, repo, pull_number } = api
+  const analysis = await latestAnalysis(api)
+  const handoff = analysis && validationHandoff(analysis.body)
+  if (!handoff || handoff.head !== pull.head.sha || handoff.verdict !== 'ready') return
+  const lines = analysis.body.split('\n')
+  if (!lines.some((line) => line.startsWith('<!-- dependency-validation-result '))) return
+  const checksLine = lines.find((line) => line.startsWith('- Kontroll av publiserte GitHub-sjekker og statuser: '))
+  if (!checksLine || checksLine.endsWith(': bestått')) return
+  const runs = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: pull.head.sha, per_page: 100 })
+  const { data: combined } = await github.rest.repos.getCombinedStatusForRef({ owner, repo, ref: pull.head.sha })
+  const statuses = combined.statuses ?? []
+  if (runs.some((run) => run.status !== 'completed' || !GREEN_CONCLUSIONS.has(run.conclusion))) return
+  if (statuses.some((status) => status.state !== 'success')) return
+  const times = [...runs.map((run) => run.completed_at), ...statuses.map((status) => status.updated_at)]
+    .map(Date.parse)
+    .filter(Number.isFinite)
+  if (times.length === 0) return
+  const changed = new Date(Math.max(...times)).toISOString()
+  const validations = await github.paginate(github.rest.actions.listWorkflowRuns, {
+    owner, repo, workflow_id: VALIDATION_WORKFLOW, event: 'workflow_dispatch', created: `>=${changed}`, per_page: 100,
+  })
+  if (validations.some((run) => run.display_title?.includes(`#${pull_number} · ${pull.head.sha}`))) return
+  await github.rest.actions.createWorkflowDispatch({
+    owner,
+    repo,
+    workflow_id: VALIDATION_WORKFLOW,
+    ref: defaultBranch,
+    inputs: { 'pr-number': String(pull_number), 'head-sha': pull.head.sha, 'analysis-run': handoff.run, 'comment-id': String(analysis.id) },
+  })
+  core.info(`PR #${pull_number}: CI er grønn etter forrige validering. Validerer ${pull.head.sha} på nytt.`)
 }
 
 const COPILOT_FIX_COMMAND = /^\/copilot-fix(?:\s+([\s\S]*))?$/

@@ -185,17 +185,12 @@ jobs:
           - actions
           - ${{ needs.select.outputs.language }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          sparse-checkout: .github/scripts/dependency-validation
-          path: workflow
-          persist-credentials: false
+      # CodeQL trekker ut koden fra arbeidskatalogen til analyze-steget, som er
+      # workspace-roten. Prosjektet må derfor ligge der, og valideringsskriptene
+      # hentes først etter analysen.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ matrix.revision == 'base' && needs.select.outputs.base || needs.select.outputs.head }}
-          path: project
           persist-credentials: false
       - if: matrix.language == 'java-kotlin'
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
@@ -206,24 +201,32 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.language == 'java-kotlin' && 'manual' || 'none' }}
-          source-root: project
           config: '{"name":"Dependency update validation"}'
           dependency-caching: false
       - if: matrix.language == 'java-kotlin'
-        working-directory: project
         run: ./gradlew testClasses --no-build-cache --no-daemon
       - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           upload: never
           upload-database: false
           output: ${{ runner.temp }}/analysis
+      - name: Kontroller den analyserte commiten
+        env:
+          TARGET: ${{ matrix.revision == 'base' && needs.select.outputs.base || needs.select.outputs.head }}
+        run: test "$(git rev-parse HEAD)" = "$TARGET"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: .github/scripts/dependency-validation
+          path: .dependency-validation
+          persist-credentials: false
       - name: Lag sammenligningsgrunnlag
         env:
           TARGET: ${{ matrix.revision == 'base' && needs.select.outputs.base || needs.select.outputs.head }}
         run: |
           set -euo pipefail
-          test "$(git -C project rev-parse HEAD)" = "$TARGET"
-          python3 workflow/.github/scripts/dependency-validation/findings.py summarize "$RUNNER_TEMP/analysis" > "$RUNNER_TEMP/findings.json"
+          python3 .dependency-validation/.github/scripts/dependency-validation/findings.py summarize "$RUNNER_TEMP/analysis" > "$RUNNER_TEMP/findings.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dependency-scan-${{ matrix.revision }}-${{ matrix.language }}
