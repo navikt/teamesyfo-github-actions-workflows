@@ -284,3 +284,67 @@ class LockfileWorkflowTest < Minitest::Test
     end
   end
 end
+
+class RestoreReadyTest < Minitest::Test
+  RESTORE = LockfileWorkflowTest::JOBS.fetch("restore_ready").fetch("steps").first.fetch("run")
+  ANALYSED = "a" * 40
+  MOVED = "b" * 40
+  # Answers the two API reads from fixtures and applies --jq like gh does.
+  FAKE_GH = <<~'BASH'
+    #!/usr/bin/env bash
+    echo "$*" >> "$GH_LOG"
+    [ "$1" = pr ] && exit 0
+    filter=""
+    data=$FIXTURE_PR
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --jq) filter=$2; shift ;;
+        */commits*) data=$FIXTURE_COMMITS ;;
+      esac
+      shift
+    done
+    if [ -n "$filter" ]; then jq -r "$filter" <<< "$data"; else printf '%s\n' "$data"; fi
+  BASH
+
+  def setup
+    @tmp = Dir.mktmpdir("restore-ready")
+    bin = File.join(@tmp, "bin")
+    FileUtils.mkdir_p(bin)
+    File.write(File.join(bin, "gh"), FAKE_GH)
+    File.chmod(0o755, File.join(bin, "gh"))
+    @log = File.join(@tmp, "gh.log")
+    @env = {
+      "PATH" => "#{bin}:#{ENV.fetch("PATH")}", "GH_LOG" => @log,
+      "REPO" => "fixture/consumer", "NUMBER" => "7", "ANALYSED" => ANALYSED, "CONVERTED" => "true", "BASE" => "main",
+    }
+  end
+
+  def teardown
+    FileUtils.remove_entry(@tmp)
+  end
+
+  def restore(head: MOVED, draft: true, labels: [], authors: ["dependabot[bot]"], converted: "true")
+    pr = {
+      state: "open", draft: draft, user: { login: "dependabot[bot]" }, base: { ref: "main" },
+      head: { sha: head }, labels: labels.map { |name| { name: name } },
+    }
+    commits = authors.each_with_index.map { |login, index| { sha: format("%040d", index), author: login && { login: login } } }
+    fixtures = { "FIXTURE_PR" => JSON.generate(pr), "FIXTURE_COMMITS" => JSON.generate(commits), "CONVERTED" => converted }
+    out, status = Open3.capture2e(@env.merge(fixtures), "bash", "-c", RESTORE)
+    assert status.success?, out
+    File.exist?(@log) ? File.readlines(@log, chomp: true).grep(/\Apr ready/) : []
+  end
+
+  def test_a_pr_moved_by_dependabot_is_made_ready_again
+    assert_equal ["pr ready 7 --repo fixture/consumer"], restore
+  end
+
+  def test_keeps_a_draft_that_this_run_did_not_make_or_that_is_unchanged_handed_over_or_taken_over
+    assert_empty restore(converted: "")
+    assert_empty restore(head: ANALYSED)
+    assert_empty restore(draft: false)
+    assert_empty restore(labels: ["copilot-fix"])
+    assert_empty restore(authors: ["dependabot[bot]", "github-actions[bot]"])
+    assert_empty restore(authors: [nil])
+  end
+end
