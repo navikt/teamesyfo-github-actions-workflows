@@ -359,7 +359,7 @@ function fakeGitHub({
   const pr = (number) => byNumber.get(number)
   const noChecks = { checkRuns: [], combinedStatus: { state: 'pending', total_count: 0 }, workflowRuns: [] }
   const byHead = (sha) => pulls.find((p) => p.head.sha === sha) ?? noChecks
-  const writes = { approvals: [], dismissals: [], enqueues: [], reviewRequests: [], dispatches: [] }
+  const writes = { approvals: [], dismissals: [], enqueues: [], reviewRequests: [], dispatches: [], comments: [] }
   const activityReads = []
   let reviewId = 100
 
@@ -413,6 +413,12 @@ function fakeGitHub({
     rest: {
       issues: {
         listComments: async ({ issue_number }) => ({ data: pr(issue_number).issueComments ?? [] }),
+        createComment: async ({ issue_number, body }) => {
+          writes.comments.push({ by: login, number: issue_number, body })
+          const comment = { user: { login }, body, created_at: new Date().toISOString() }
+          pr(issue_number).issueComments = [...(pr(issue_number).issueComments ?? []), comment]
+          return { data: comment }
+        },
       },
       repos: {
         getCollaboratorPermissionLevel: async ({ username }) => ({
@@ -441,6 +447,13 @@ function fakeGitHub({
       },
       actions: {
         listWorkflowRunsForRepo: async ({ head_sha }) => ({ data: { workflow_runs: byHead(head_sha).workflowRuns } }),
+        listWorkflowRuns: async ({ workflow_id, created }) => ({
+          data: {
+            workflow_runs: pulls
+              .flatMap((p) => p.validationRuns ?? [])
+              .filter((run) => workflow_id === 'dependency-validation.yaml' && run.created_at >= created.replace(/^>=/, '')),
+          },
+        }),
         createWorkflowDispatch: async (params) => {
           writes.dispatches.push({ by: login, ...params })
           return { data: {} }
@@ -1171,6 +1184,178 @@ describe('selectCopilotFixCandidate', () => {
       },
     ])
     assert.deepEqual(core.outputs, {})
+  })
+
+  describe('after an earlier analysis', () => {
+    const FIXED = '9'.repeat(40)
+    const RERUN = '7'.repeat(40)
+    const lostFixTrigger = 'Dependabot har laget PR-en på nytt uten den tidligere rettelsen'
+    // night_validation hands the head after the agent's push to the validation.
+    const assessment = (initial, final) => ({
+      id: 77,
+      user: { login: ACTIONS },
+      body: `### Analyse\n\n<!-- dependency-validation 500 ${final} ready -->\n\n<!-- copilot-fix-head ${initial} -->`,
+    })
+    const onTop = (sha, parent) => ({ sha, author: { login: ACTIONS }, parents: [{ sha: parent }], commit: { message: 'Fiks' } })
+    const recreated = (final, initial = OLDER) =>
+      analysed(OLDER, {
+        draft: true,
+        pastCommits: [earlierCommit('1.0.1'), onTop(FIXED, OLDER), onTop(RERUN, FIXED)],
+        issueComments: [assessment(initial, final)],
+      })
+
+    it('analyses a recreated draft again when Dependabot replaced the earlier fix', async () => {
+      const pull = recreated(FIXED)
+      const { core } = await select([pull])
+      assert.deepEqual(core.outputs, {
+        pr_number: '1',
+        head_ref: pull.head.ref,
+        head_sha: HEAD,
+        trigger: lostFixTrigger,
+        review_id: '',
+        previous_fix: `${OLDER}...${FIXED}`,
+      })
+    })
+
+    it('finds the whole fix when /copilot-fix analysed a head that already had it', async () => {
+      const { core } = await select([recreated(RERUN, RERUN)])
+      assert.equal(core.outputs.previous_fix, `${OLDER}...${RERUN}`)
+    })
+
+    it('skips a draft whose analysis pushed nothing when Dependabot rebases the same update', async () => {
+      const { core } = await select([recreated(OLDER)])
+      assert.deepEqual(core.outputs, {})
+    })
+
+    it('keeps the lost fix for /copilot-fix after a new analysis failed', async () => {
+      const pull = recreated(FIXED)
+      pull.issueComments.push({ id: 78, user: { login: ACTIONS }, body: `<!-- copilot-fix-uten-analyse 600 -->\nFeilet.\n\n<!-- copilot-fix-head ${HEAD} -->` })
+      const scheduled = await select([pull])
+      assert.deepEqual(scheduled.core.outputs, {})
+      const { core } = await select([pull], { instruction: 'Prøv igjen' })
+      assert.equal(core.outputs.previous_fix, `${OLDER}...${FIXED}`)
+    })
+
+    it('passes the lost fix along with /copilot-fix', async () => {
+      const { core } = await select([recreated(FIXED)], { instruction: 'Gjør rettelsen på nytt' })
+      assert.equal(core.outputs.trigger, 'et teammedlem ba om det med /copilot-fix')
+      assert.equal(core.outputs.previous_fix, `${OLDER}...${FIXED}`)
+    })
+  })
+
+  describe('keeping analysed PRs moving', () => {
+    const FIX = 'c'.repeat(40)
+    const HUMAN = '8'.repeat(40)
+    const humanCommit = (files) => ({ sha: HUMAN, author: { login: 'maintainer' }, parents: [{ sha: HEAD }], commit: { message: 'Kjør CI' }, files })
+    // The agent's fix on top, sent to validation as in automatic mode.
+    const conflicted = ({ human, handoff = FIX } = {}) => {
+      const pull = major({ labels: [{ name: 'copilot-fix' }], draft: true, mergeable_state: 'dirty' })
+      const agentFix = {
+        sha: FIX,
+        author: { login: ACTIONS },
+        parents: [{ sha: human ? HUMAN : HEAD }],
+        commit: { message: 'Fiks', committer: { date: '2026-12-01T00:00:00Z' } },
+      }
+      const analysis = {
+        id: 77,
+        user: { login: ACTIONS },
+        created_at: '2026-12-01T01:00:00Z',
+        body: ['### Analyse', ...(handoff ? [`<!-- dependency-validation 500 ${handoff} ready -->`] : []), `<!-- copilot-fix-head ${HEAD} -->`].join('\n'),
+      }
+      const commits = [...pull.commits, ...(human ? [human] : []), agentFix]
+      return { ...pull, head: { ...pull.head, sha: FIX }, commits, issueComments: [analysis] }
+    }
+    const written = (writes) => writes.comments.map((comment) => comment.body)
+
+    it('asks Dependabot once to recreate a conflicted PR, then asks a person after an hour', async () => {
+      const pull = conflicted()
+      const first = await select([pull], { requested: '' })
+      assert.deepEqual(first.writes.comments, [{ by: ACTIONS, number: 1, body: '@dependabot recreate' }])
+      assert.deepEqual(first.writes.dispatches, [])
+      const soon = await select([pull], { requested: '' })
+      assert.deepEqual(soon.writes.comments, [])
+      pull.issueComments.find((comment) => comment.body === '@dependabot recreate').created_at = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString()
+      const later = await select([pull], { requested: '' })
+      assert.equal(later.writes.comments.length, 1)
+      assert.ok(later.writes.comments[0].body.startsWith(`<!-- copilot-fix-refresh ${FIX} -->\n`))
+      assert.match(later.writes.comments[0].body, /Kommenter `@dependabot recreate`/)
+      const again = await select([pull], { requested: '' })
+      assert.deepEqual(again.writes.comments, [])
+    })
+
+    it('treats an empty commit from a person as no change', async () => {
+      const { writes } = await select([conflicted({ human: humanCommit([]) })], { requested: '' })
+      assert.deepEqual(written(writes), ['@dependabot recreate'])
+    })
+
+    const kept = [
+      ['would discard changes from a person', conflicted({ human: humanCommit([{ filename: 'src/a.ts' }]) }), /endringer fra et menneske/],
+      ['cannot find the fix again, as in the manual modes', conflicted({ handoff: null }), /kan ikke finne Copilot-rettelsen/],
+      ['validated another head than the current one', conflicted({ handoff: HEAD }), /kan ikke finne Copilot-rettelsen/],
+    ]
+    for (const [name, pull, reason] of kept) {
+      it(`explains the conflict once instead of a recreate that ${name}`, async () => {
+        const { writes } = await select([pull], { requested: '' })
+        assert.equal(writes.comments.length, 1)
+        assert.ok(writes.comments[0].body.startsWith(`<!-- copilot-fix-refresh ${FIX} -->\n`))
+        assert.match(writes.comments[0].body, reason)
+        assert.doesNotMatch(writes.comments[0].body, /^@dependabot recreate$/m)
+        const again = await select([pull], { requested: '' })
+        assert.deepEqual(again.writes.comments, [])
+      })
+    }
+
+    const validated = (checks = 'feilet', overrides = {}) =>
+      analysed(HEAD, {
+        draft: true,
+        issueComments: [
+          {
+            id: 77,
+            user: { login: ACTIONS },
+            body: [
+              '### Analyse',
+              '<!-- dependency-validation 500 ' + HEAD + ' ready -->',
+              '<!-- dependency-validation-result 600 1 -->',
+              '- Bygg og tester: bestått',
+              `- Kontroll av publiserte GitHub-sjekker og statuser: ${checks}`,
+              '<!-- /dependency-validation-result -->',
+              `<!-- copilot-fix-head ${HEAD} -->`,
+            ].join('\n'),
+          },
+        ],
+        checkRuns: [{ name: 'build', status: 'completed', conclusion: 'success', completed_at: '2026-12-14T08:00:00Z' }],
+        combinedStatus: { state: 'success', statuses: [] },
+        ...overrides,
+      })
+
+    const validationRun = (created_at) => ({ display_title: `Avhengighetskontroll #1 · ${HEAD} · 500`, created_at })
+
+    it('validates the same head again when CI has turned green since a failed check', async () => {
+      const { writes } = await select([validated('feilet', { validationRuns: [validationRun('2026-12-14T07:59:59.000Z')] })], { requested: '' })
+      assert.deepEqual(writes.dispatches, [
+        {
+          by: ACTIONS,
+          owner: 'navikt',
+          repo: 'app',
+          workflow_id: 'dependency-validation.yaml',
+          ref: 'main',
+          inputs: { 'pr-number': '1', 'head-sha': HEAD, 'analysis-run': '500', 'comment-id': '77' },
+        },
+      ])
+    })
+
+    const unchanged = [
+      ['the checks passed in the last validation', validated('bestått')],
+      ['a check is still running', validated('feilet', { checkRuns: [{ name: 'build', status: 'in_progress', conclusion: null }] })],
+      ['a check is still red', validated('feilet', { checkRuns: [{ name: 'build', status: 'completed', conclusion: 'failure', completed_at: '2026-12-14T08:00:00Z' }] })],
+      ['a validation has started since CI turned green', validated('feilet', { validationRuns: [validationRun('2026-12-14T08:00:00.000Z')] })],
+    ]
+    for (const [name, pull] of unchanged) {
+      it(`does not validate again when ${name}`, async () => {
+        const { writes } = await select([pull], { requested: '' })
+        assert.deepEqual(writes.dispatches, [])
+      })
+    }
   })
 
   describe('with an instruction from /copilot-fix', () => {

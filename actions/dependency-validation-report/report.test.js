@@ -93,6 +93,14 @@ test('a head that moved during ready transition is returned to draft', async () 
   assert.deepEqual(f.writes, ['comment', 'ready', 'draft'])
 })
 
+test('a PR with a merge conflict stays draft after a successful validation', async () => {
+  const f = fixture()
+  f.pull.mergeable = false
+  await f.invoke()
+  assert.deepEqual(f.writes, ['comment'])
+  assert.match(f.comment.body, /har konflikt med default-branchen/)
+})
+
 test('newer results replace the previous section, older runs and attempts leave it intact', () => {
   const f = fixture()
   const v1 = updateBody(f.comment.body, 'gamle resultater', '200', '1')

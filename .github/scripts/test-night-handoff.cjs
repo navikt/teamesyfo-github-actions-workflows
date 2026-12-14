@@ -87,7 +87,18 @@ test('feil i kontroll, push eller lockfil stopper validering', async () => {
     assert.deepEqual(f.writes, ['edit'])
     assert.ok(f.analysis.body.includes('må følges opp manuelt'))
     assert.ok(!f.analysis.body.includes('<!-- dependency-validation '))
+    // Velgeren tar ikke samme head igjen etter en feilet analyse.
+    assert.ok(f.analysis.body.endsWith('<!-- copilot-fix-head ' + initial + ' -->'))
   }
+})
+
+test('en feilet analyse beholder ikke agentens egne overleveringsmarkører', async () => {
+  const f = setup(); f.env.GUARDS_OK = 'false'
+  f.analysis.body += '\n<!-- dependency-validation 1 ' + final + ' ready -->\n<!-- copilot-fix-head ' + final + ' -->'
+  await f.run()
+  assert.ok(!f.analysis.body.includes('<!-- dependency-validation '))
+  assert.ok(!f.analysis.body.includes(final))
+  assert.ok(f.analysis.body.endsWith('<!-- copilot-fix-head ' + initial + ' -->'))
 })
 
 test('annen forfatter, manglende eller flertydig bevis og feil kjøring gir ingen bestilling', async () => {
@@ -98,6 +109,7 @@ test('annen forfatter, manglende eller flertydig bevis og feil kjøring gir inge
   ]) {
     const f = setup(); mutate(f); await f.run()
     assert.deepEqual(f.writes, ['new'])
+    assert.ok(f.comments.at(-1).body.endsWith('<!-- copilot-fix-head ' + initial + ' -->'))
   }
 })
 

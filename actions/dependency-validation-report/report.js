@@ -38,7 +38,8 @@ function assessment(comment, pull, env, repository) {
   return { initial, verdict: marker[3] }
 }
 
-function summary(env, assessed, runUrl) {
+// conflict: GitHub has found that the PR cannot be merged into the default branch.
+function summary(env, assessed, runUrl, { conflict = false } = {}) {
   const build = env.BUILD_RESULT
   const scan = env.SCAN_RESULT
   const smoke = env.SMOKE_RESULT
@@ -47,10 +48,11 @@ function summary(env, assessed, runUrl) {
     build === 'success' && scan === 'success' && env.CHECKS_RESULT === 'success' &&
     (smoke === 'success' || (smoke === 'skipped' && env.PROFILE !== 'next-demo')) &&
     (deploy === 'success' || deploy === 'skipped')
-  const ready = complete && assessed.verdict === 'ready'
+  const ready = complete && assessed.verdict === 'ready' && !conflict
   let conclusion
   if (!complete) conclusion = 'Valideringen er ufullstendig eller har feilet. Gjennomgå kjøringen før review.'
-  else if (!ready) conclusion = 'De automatiske kontrollene besto. Vurderingen over krever manuell oppfølging.'
+  else if (assessed.verdict !== 'ready') conclusion = 'De automatiske kontrollene besto. Vurderingen over krever manuell oppfølging.'
+  else if (conflict) conclusion = 'De automatiske kontrollene besto, men PR-en har konflikt med default-branchen og må oppdateres før review.'
   else if (assessed.initial === env.EXPECTED_HEAD) conclusion = 'Vurdert som trygg å ta til review uten kodeendring. De planlagte kontrollene besto på denne commiten.'
   else conclusion = 'Endringene er klare til menneskelig review. De planlagte kontrollene besto på denne commiten.'
   const result = value => STATUS.get(value) ?? 'mangler resultat'
@@ -134,7 +136,7 @@ async function report({ github, context, env, info }) {
     }
   }
   const url = `${context.serverUrl}/${repository.full_name}/actions/runs/${run}/attempts/${env.GITHUB_RUN_ATTEMPT}`
-  const { ready, body } = summary(env, assessed, url)
+  const { ready, body } = summary(env, assessed, url, { conflict: pull.mergeable === false })
   const updated = updateBody(comment.body, body, run, env.GITHUB_RUN_ATTEMPT)
   if (updated === null) return info('En nyere validering har allerede rapportert.')
   const latest = await current()

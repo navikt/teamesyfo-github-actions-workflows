@@ -10,6 +10,10 @@ elif jq -e 'any(.status != "completed")' <<< "$checks" >/dev/null; then
   echo pending
 elif jq -e 'all(.conclusion == "success" and ((.output.summary // "") | test("may not have found all|missing configuration"; "i") | not))' <<< "$checks" >/dev/null; then
   echo success
+# Default setup analyserer ikke Dependabot-PR-er. Sjekken sier da bare at
+# konfigurasjonene fra default-branchen mangler, og den lokale analysen tar over.
+elif jq -e 'all(.conclusion == "neutral" and ((.output.title // "") | test("^[1-9][0-9]* configurations? not found$")))' <<< "$checks" >/dev/null; then
+  echo absent
 else
   echo failure
 fi
