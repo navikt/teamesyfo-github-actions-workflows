@@ -1274,18 +1274,20 @@ describe('selectCopilotFixCandidate', () => {
     }
     const written = (writes) => writes.comments.map((comment) => comment.body)
 
-    it('asks Dependabot once to recreate a conflicted PR, then asks a person after an hour', async () => {
+    // Dependabot ignores @dependabot recreate from github-actions[bot], so the
+    // workflow never writes the command itself.
+    const asksPersonToRecreate = (writes) => {
+      assert.equal(writes.comments.length, 1)
+      assert.ok(writes.comments[0].body.startsWith(`<!-- copilot-fix-refresh ${FIX} -->\n`))
+      assert.match(writes.comments[0].body, /Kommenter `@dependabot recreate`\. Copilot gjør da rettelsen på nytt/)
+      assert.doesNotMatch(writes.comments[0].body, /^@dependabot recreate$/m)
+    }
+
+    it('asks a person once to recreate a conflicted PR when the fix can be found again', async () => {
       const pull = conflicted()
       const first = await select([pull], { requested: '' })
-      assert.deepEqual(first.writes.comments, [{ by: ACTIONS, number: 1, body: '@dependabot recreate' }])
+      asksPersonToRecreate(first.writes)
       assert.deepEqual(first.writes.dispatches, [])
-      const soon = await select([pull], { requested: '' })
-      assert.deepEqual(soon.writes.comments, [])
-      pull.issueComments.find((comment) => comment.body === '@dependabot recreate').created_at = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString()
-      const later = await select([pull], { requested: '' })
-      assert.equal(later.writes.comments.length, 1)
-      assert.ok(later.writes.comments[0].body.startsWith(`<!-- copilot-fix-refresh ${FIX} -->\n`))
-      assert.match(later.writes.comments[0].body, /Kommenter `@dependabot recreate`/)
       const again = await select([pull], { requested: '' })
       assert.deepEqual(again.writes.comments, [])
     })
@@ -1296,13 +1298,13 @@ describe('selectCopilotFixCandidate', () => {
       pull.mergeable = false
       pull.readsAs = [unknown, unknown]
       const { writes, pauses } = await select([pull], { requested: '' })
-      assert.deepEqual(written(writes), ['@dependabot recreate'])
+      asksPersonToRecreate(writes)
       assert.deepEqual(pauses, [3000, 3000])
     })
 
     it('treats an empty commit from a person as no change', async () => {
       const { writes } = await select([conflicted({ human: humanCommit([]) })], { requested: '' })
-      assert.deepEqual(written(writes), ['@dependabot recreate'])
+      asksPersonToRecreate(writes)
     })
 
     const kept = [
@@ -1311,12 +1313,12 @@ describe('selectCopilotFixCandidate', () => {
       ['validated another head than the current one', conflicted({ handoff: HEAD }), /kan ikke finne Copilot-rettelsen/],
     ]
     for (const [name, pull, reason] of kept) {
-      it(`explains the conflict once instead of a recreate that ${name}`, async () => {
+      it(`warns once about a recreate that ${name}`, async () => {
         const { writes } = await select([pull], { requested: '' })
         assert.equal(writes.comments.length, 1)
         assert.ok(writes.comments[0].body.startsWith(`<!-- copilot-fix-refresh ${FIX} -->\n`))
         assert.match(writes.comments[0].body, reason)
-        assert.doesNotMatch(writes.comments[0].body, /^@dependabot recreate$/m)
+        assert.match(writes.comments[0].body, /Løs konflikten/)
         const again = await select([pull], { requested: '' })
         assert.deepEqual(again.writes.comments, [])
       })
