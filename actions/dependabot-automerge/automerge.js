@@ -856,25 +856,21 @@ async function maintainAnalysedPullRequests({ github, core, owner, repo, default
 
 // Dependabot stops rebasing a PR once someone else has pushed to it. After a
 // fix from the agent, a conflict therefore needs a new PR from Dependabot. The
-// selector then analyses it again, with the lost fix as a starting point.
-// Commits from a person are never discarded, unless they are empty.
+// selector then analyses it again, with the lost fix as a starting point. It
+// asks only when it can find that fix again after the recreate, and never
+// when a person has changed the PR, so nothing is discarded unnoticed.
 async function requestRecreate({ api, core, pull, defaultBranch }) {
   const { github, owner, repo, pull_number } = api
   const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number, per_page: 100 })
-  const foreign = commits.filter((commit) => commit.author?.login !== DEPENDABOT_LOGIN)
-  if (foreign.length === 0) return
-  for (const commit of foreign.filter((item) => item.author?.login !== GITHUB_ACTIONS_LOGIN)) {
-    const { data } = await github.rest.repos.getCommit({ owner, repo, ref: commit.sha })
-    if (data.files?.length !== 0) {
-      core.info(`PR #${pull_number} har konflikt og endringer fra et menneske. Ber ikke Dependabot lage den på nytt.`)
-      return
-    }
-  }
+  if (commits.every((commit) => commit.author?.login === DEPENDABOT_LOGIN)) return
   const head = commits.find((commit) => commit.sha === pull.head.sha)
   const since = Date.parse(head?.commit?.committer?.date)
   if (!Number.isFinite(since)) return
   const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pull_number, per_page: 100 })
   const own = comments.filter((comment) => comment.user?.login === GITHUB_ACTIONS_LOGIN && Date.parse(comment.created_at) >= since)
+  const conflict = `PR-en har konflikt med \`${defaultBranch}\`.`
+  const blocker = await recreateBlocker({ api, pull, commits })
+  if (blocker) return askPerson({ api, core, pull, own, text: [`${conflict} ${blocker}`, '', `Løs konflikten, eller kommenter \`${RECREATE_COMMAND}\` og deretter \`/copilot-fix\` for en ny vurdering.`] })
   const requests = own.filter((comment) => comment.body?.trim() === RECREATE_COMMAND)
   if (requests.length === 0) {
     await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body: RECREATE_COMMAND })
@@ -885,16 +881,36 @@ async function requestRecreate({ api, core, pull, defaultBranch }) {
   // finalize starts the selector again after each analysis, so the hour keeps
   // a quick rerun from asking a person too early.
   if (Date.now() - Math.min(...requests.map((comment) => Date.parse(comment.created_at))) < RECREATE_WAIT_MS) return
-  const marker = `<!-- copilot-fix-refresh ${pull.head.sha} -->`
-  if (own.some((comment) => comment.body?.split('\n').includes(marker))) return
-  const body = [
-    marker,
-    `PR-en har konflikt med \`${defaultBranch}\`. Dependabot oppdaterer den ikke selv etter Copilot-rettelsen, og har ikke svart på \`${RECREATE_COMMAND}\` fra workflowen.`,
+  await askPerson({ api, core, pull, own, text: [
+    `${conflict} Dependabot oppdaterer den ikke selv etter Copilot-rettelsen, og har ikke svart på \`${RECREATE_COMMAND}\` fra workflowen.`,
     '',
     `Kommenter \`${RECREATE_COMMAND}\`. Copilot gjør da rettelsen på nytt i neste nattlige kjøring.`,
-  ].join('\n')
-  await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body })
-  core.info(`PR #${pull_number} har fortsatt konflikt. Ba et menneske lage den på nytt.`)
+  ] })
+}
+
+// Why a recreate would lose something that the selector cannot give back.
+async function recreateBlocker({ api, pull, commits }) {
+  const { github, owner, repo } = api
+  const others = commits.filter((commit) => ![DEPENDABOT_LOGIN, GITHUB_ACTIONS_LOGIN].includes(commit.author?.login))
+  for (const commit of others) {
+    const { data } = await github.rest.repos.getCommit({ owner, repo, ref: commit.sha })
+    if (data.files?.length !== 0) return 'Den har endringer fra et menneske, som `@dependabot recreate` ville forkastet.'
+  }
+  const analysis = await latestAnalysis(api)
+  const handoff = analysis && validationHandoff(analysis.body)
+  if (handoff?.head !== pull.head.sha || !(await lostFix(api, analysis))) {
+    return 'Workflowen kan ikke finne Copilot-rettelsen igjen etter `@dependabot recreate`, så den ber ikke Dependabot lage PR-en på nytt.'
+  }
+  return null
+}
+
+// One explanation per head, so a person knows what to do.
+async function askPerson({ api, core, pull, own, text }) {
+  const { github, owner, repo, pull_number } = api
+  const marker = `<!-- copilot-fix-refresh ${pull.head.sha} -->`
+  if (own.some((comment) => comment.body?.split('\n').includes(marker))) return
+  await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body: [marker, ...text].join('\n') })
+  core.info(`PR #${pull_number} har konflikt. Ba et menneske følge opp.`)
 }
 
 // An assessment that the validation could not confirm because CI was red or

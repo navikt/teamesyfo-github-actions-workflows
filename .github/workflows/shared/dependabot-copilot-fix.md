@@ -797,12 +797,15 @@ jobs:
               const reason = proof ? 'Kjøringen publiserte ingen entydig analyse.' : 'En kontroll, push eller klargjøring av lockfila ble ikke bekreftet.'
               const text = reason + ' PR-en må følges opp manuelt. Start en ny vurdering med `/copilot-fix`. [Se kjøringen](' +
                 process.env.GITHUB_SERVER_URL + '/' + owner + '/' + repo + '/actions/runs/' + run + ').'
+              // Som finalize i de manuelle modusene: velgeren tar ikke samme
+              // head igjen før noen ber om det med /copilot-fix.
+              const analysedHead = '<!-- copilot-fix-head ' + INITIAL + ' -->'
               if (!await current()) return
               if (analyses.length === 1) {
                 const comment = analyses[0]
-                if (!comment.body.includes(marker)) await github.rest.issues.updateComment({owner, repo, comment_id: comment.id, body: comment.body + '\n\n' + marker + '\n' + text})
+                if (!comment.body.includes(marker)) await github.rest.issues.updateComment({owner, repo, comment_id: comment.id, body: comment.body + '\n\n' + marker + '\n' + text + '\n\n' + analysedHead})
               } else if (!prior) {
-                await github.rest.issues.createComment({...issue, body: marker + '\n' + text})
+                await github.rest.issues.createComment({...issue, body: marker + '\n' + text + '\n\n' + analysedHead})
               }
               return
             }
@@ -1172,6 +1175,13 @@ kommentaren ha nøyaktig én egen vurderingslinje. Bruk
 gjennomført vurderingen og ikke har åpne vesentlige funn. Ellers skriver du
 `**Vurdering:** Trenger manuell oppfølging.` og oppgir hvorfor. Workflowen
 supplerer kommentaren med resultatet for den endelige commiten.
+
+En rød CI-jobb er ikke alene et vesentlig funn. Valideringen kontrollerer CI
+for den endelige commiten, og validerer på nytt når CI blir grønn på samme
+commit. Kan du vise at feilen ikke skyldes oppdateringen eller rettelsen, for
+eksempel en ustabil test eller infrastruktur, velg «Klar for review etter grønn
+validering» og beskriv feilen under **Usikkerhet**. Velg manuell oppfølging når
+feilen kan skyldes oppdateringen, og du ikke har fått sjekket det.
 
 Ikke skriv hvordan CI startes. Workflowen legger til den instruksen selv når
 pushen er bekreftet.
