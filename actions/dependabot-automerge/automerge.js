@@ -768,14 +768,23 @@ function lastNonBlankLine(text) {
   return (text ?? '').split('\n').map((line) => line.trim()).filter(Boolean).at(-1)
 }
 
-// The newest comment from the workflow with a head marker on its last line.
-async function latestAnalysis({ github, owner, repo, pull_number }) {
+// The comments from the workflow with a head marker on their last line, oldest first.
+async function listAnalyses({ github, owner, repo, pull_number }) {
   const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pull_number, per_page: 100 })
   return comments
     .filter((comment) => comment.user?.login === GITHUB_ACTIONS_LOGIN)
     .map((comment) => ({ id: comment.id, body: comment.body ?? '', sha: lastNonBlankLine(comment.body)?.match(ANALYSED_HEAD)?.[1] }))
     .filter((analysis) => analysis.sha)
-    .at(-1)
+}
+
+async function latestAnalysis(api) {
+  return (await listAnalyses(api)).at(-1)
+}
+
+// The newest analysis that was handed to validation. A later analysis that
+// failed has no handoff, so a retry still finds the fix before it.
+function latestHandoff(analyses) {
+  return analyses.filter((analysis) => validationHandoff(analysis.body)).at(-1)
 }
 
 // The head that night_validation sent to validation. It differs from the
@@ -794,7 +803,7 @@ function validationHandoff(body) {
 // change from the default branch is not passed on as the agent's fix.
 const LOST_FIX_DEPTH = 20
 async function lostFix(api, analysis) {
-  const handoff = validationHandoff(analysis.body)
+  const handoff = analysis && validationHandoff(analysis.body)
   if (!handoff) return null
   let sha = handoff.head
   for (let depth = 0; depth < LOST_FIX_DEPTH; depth++) {
@@ -808,9 +817,10 @@ async function lostFix(api, analysis) {
 }
 
 async function assessAnalysedPullRequest({ api, head }) {
-  const analysis = await latestAnalysis(api)
+  const analyses = await listAnalyses(api)
+  const analysis = analyses.at(-1)
   if (!analysis || analysis.sha === head.sha) return { reason: 'har allerede etiketten copilot-fix' }
-  const previousFix = await lostFix(api, analysis)
+  const previousFix = await lostFix(api, latestHandoff(analyses))
   if (previousFix) return { previousFix }
   const commit = await getCommitIfExists(api, analysis.sha)
   const key = updateKey(parseUpdatedDependencies(head.commit.message))
@@ -828,8 +838,8 @@ async function assessInstructedPullRequest({ api, pull, defaultBranch }) {
   const { github, owner, repo, pull_number } = api
   const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number, per_page: 100 })
   if (commits.some((commit) => commit.author?.login !== DEPENDABOT_LOGIN)) return assessment
-  const analysis = await latestAnalysis(api)
-  return analysis && analysis.sha !== pull.head.sha ? { ...assessment, previousFix: await lostFix(api, analysis) } : assessment
+  const previousFix = await lostFix(api, latestHandoff(await listAnalyses(api)))
+  return previousFix ? { ...assessment, previousFix } : assessment
 }
 
 const RECREATE_COMMAND = '@dependabot recreate'
@@ -896,9 +906,8 @@ async function recreateBlocker({ api, pull, commits }) {
     const { data } = await github.rest.repos.getCommit({ owner, repo, ref: commit.sha })
     if (data.files?.length !== 0) return 'Den har endringer fra et menneske, som `@dependabot recreate` ville forkastet.'
   }
-  const analysis = await latestAnalysis(api)
-  const handoff = analysis && validationHandoff(analysis.body)
-  if (handoff?.head !== pull.head.sha || !(await lostFix(api, analysis))) {
+  const analysis = latestHandoff(await listAnalyses(api))
+  if (validationHandoff(analysis?.body ?? '')?.head !== pull.head.sha || !(await lostFix(api, analysis))) {
     return 'Workflowen kan ikke finne Copilot-rettelsen igjen etter `@dependabot recreate`, så den ber ikke Dependabot lage PR-en på nytt.'
   }
   return null

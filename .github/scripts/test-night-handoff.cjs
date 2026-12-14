@@ -92,6 +92,15 @@ test('feil i kontroll, push eller lockfil stopper validering', async () => {
   }
 })
 
+test('en feilet analyse beholder ikke agentens egne overleveringsmarkører', async () => {
+  const f = setup(); f.env.GUARDS_OK = 'false'
+  f.analysis.body += '\n<!-- dependency-validation 1 ' + final + ' ready -->\n<!-- copilot-fix-head ' + final + ' -->'
+  await f.run()
+  assert.ok(!f.analysis.body.includes('<!-- dependency-validation '))
+  assert.ok(!f.analysis.body.includes(final))
+  assert.ok(f.analysis.body.endsWith('<!-- copilot-fix-head ' + initial + ' -->'))
+})
+
 test('annen forfatter, manglende eller flertydig bevis og feil kjøring gir ingen bestilling', async () => {
   for (const mutate of [
     f => { f.analysis.user.id = 42 }, f => { f.analysis.body = ready },

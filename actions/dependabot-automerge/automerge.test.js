@@ -1227,6 +1227,15 @@ describe('selectCopilotFixCandidate', () => {
       assert.deepEqual(core.outputs, {})
     })
 
+    it('keeps the lost fix for /copilot-fix after a new analysis failed', async () => {
+      const pull = recreated(FIXED)
+      pull.issueComments.push({ id: 78, user: { login: ACTIONS }, body: `<!-- copilot-fix-uten-analyse 600 -->\nFeilet.\n\n<!-- copilot-fix-head ${HEAD} -->` })
+      const scheduled = await select([pull])
+      assert.deepEqual(scheduled.core.outputs, {})
+      const { core } = await select([pull], { instruction: 'Prøv igjen' })
+      assert.equal(core.outputs.previous_fix, `${OLDER}...${FIXED}`)
+    })
+
     it('passes the lost fix along with /copilot-fix', async () => {
       const { core } = await select([recreated(FIXED)], { instruction: 'Gjør rettelsen på nytt' })
       assert.equal(core.outputs.trigger, 'et teammedlem ba om det med /copilot-fix')

@@ -803,7 +803,9 @@ jobs:
               if (!await current()) return
               if (analyses.length === 1) {
                 const comment = analyses[0]
-                if (!comment.body.includes(marker)) await github.rest.issues.updateComment({owner, repo, comment_id: comment.id, body: comment.body + '\n\n' + marker + '\n' + text + '\n\n' + analysedHead})
+                // Agentens egne markører skal ikke se ut som en overlevering.
+                const cleaned = comment.body.split('\n').filter(l => !l.startsWith('<!-- dependency-validation') && !l.startsWith('<!-- /dependency-validation') && !l.startsWith('<!-- copilot-fix-head ')).join('\n').trimEnd()
+                if (!comment.body.includes(marker)) await github.rest.issues.updateComment({owner, repo, comment_id: comment.id, body: cleaned + '\n\n' + marker + '\n' + text + '\n\n' + analysedHead})
               } else if (!prior) {
                 await github.rest.issues.createComment({...issue, body: marker + '\n' + text + '\n\n' + analysedHead})
               }
