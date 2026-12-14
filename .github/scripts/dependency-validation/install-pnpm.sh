@@ -9,9 +9,10 @@ for file in package.json pnpm-lock.yaml; do
   mode=$(git ls-tree "$base" -- "$file" | cut -d' ' -f1)
   [[ "$mode" =~ ^100(644|755)$ && "$(git ls-tree "$HEAD_SHA" -- "$file" | cut -d' ' -f1)" = "$mode" ]]
 done
-# Changes to normal application sources and workflow definitions do not
-# affect the dependency install. Other package/workspace inputs need review.
-ignored=(':(top,exclude)package.json' ':(top,exclude)pnpm-lock.yaml' ':(top,glob,exclude).github/workflows/*')
+# Changes to normal application sources, Nais manifests and workflow
+# definitions do not affect the dependency install. Other package/workspace
+# inputs need review.
+ignored=(':(top,exclude)package.json' ':(top,exclude)pnpm-lock.yaml' ':(top,glob,exclude).github/workflows/*' ':(top,glob,exclude)nais/**' ':(top,glob,exclude).nais/**')
 for ext in ts tsx js jsx css scss; do ignored+=(":(top,glob,exclude)src/**/*.$ext"); done
 git diff --quiet "$base" "$HEAD_SHA" -- . "${ignored[@]}" || {
   echo "::error::Pakkeoppsettet har endret seg. Installasjonen krever manuell kontroll."

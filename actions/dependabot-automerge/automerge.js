@@ -657,7 +657,7 @@ const RED_CI_CONCLUSIONS = new Set(['failure', 'timed_out', 'startup_failure'])
 // the workflow for the oldest Dependabot PR that qualifies. A PR qualifies when
 // CI is red on its head, or when the automerge policy leaves the update for a
 // human. The newest Copilot review of the same update, if any, is context.
-async function selectCopilotFixCandidate({ github, context, core, requested, instruction = '', defaultBranch, workflowFile }) {
+async function selectCopilotFixCandidate({ github, context, core, requested, instruction = '', defaultBranch, workflowFile, wait = pause }) {
   const { owner, repo } = context.repo
   if (context.eventName === 'issue_comment') {
     await startCopilotFixFromCommand({ github, context, core, defaultBranch, workflowFile })
@@ -671,7 +671,7 @@ async function selectCopilotFixCandidate({ github, context, core, requested, ins
   if (!requested) {
     const open = (await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', sort: 'created', direction: 'asc', per_page: 100 }))
       .filter((pull) => pull.user?.login === DEPENDABOT_LOGIN)
-    await maintainAnalysedPullRequests({ github, core, owner, repo, defaultBranch, pulls: open })
+    await maintainAnalysedPullRequests({ github, core, owner, repo, defaultBranch, pulls: open, wait })
     numbers = open.map((pull) => pull.number)
   }
   for (const number of numbers) {
@@ -846,15 +846,32 @@ const RECREATE_COMMAND = '@dependabot recreate'
 const RECREATE_WAIT_MS = 60 * 60 * 1000
 const VALIDATION_WORKFLOW = 'dependency-validation.yaml'
 const GREEN_CONCLUSIONS = new Set(['success', 'neutral', 'skipped'])
+const MERGEABILITY_READS = 4
+const MERGEABILITY_PAUSE_MS = 3000
+
+function pause(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+// GitHub computes mergeability in the background. The first read after a
+// change to the PR or the default branch has mergeable null, and a conflict
+// shows only in a later read.
+async function readWithMergeability({ github, owner, repo, pull_number }, wait) {
+  for (let read = 1; ; read++) {
+    const { data } = await github.rest.pulls.get({ owner, repo, pull_number })
+    if (data.mergeable !== null || read === MERGEABILITY_READS) return data
+    await wait(MERGEABILITY_PAUSE_MS)
+  }
+}
 
 // Runs in the scheduled selection, before any AI. Keeps analysed PRs moving
 // without a new analysis. A failure on one PR is a warning, so it does not stop
 // the selection.
-async function maintainAnalysedPullRequests({ github, core, owner, repo, defaultBranch, pulls }) {
+async function maintainAnalysedPullRequests({ github, core, owner, repo, defaultBranch, pulls, wait }) {
   for (const listed of pulls.filter(hasCopilotFixLabel)) {
     const api = { github, owner, repo, pull_number: listed.number }
     try {
-      const { data: pull } = await github.rest.pulls.get({ owner, repo, pull_number: listed.number })
+      const pull = await readWithMergeability(api, wait)
       if (copilotFixPullRequestProblem(pull, defaultBranch, { allowDraft: true })) continue
       if (pull.mergeable_state === 'dirty') await requestRecreate({ api, core, pull, defaultBranch })
       else if (pull.draft) await validateAgain({ api, core, pull, defaultBranch })

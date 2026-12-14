@@ -467,7 +467,12 @@ function fakeGitHub({
             .map((p) => (p.listedAs ? { ...p, ...p.listedAs } : p))
             .filter((p) => !base || p.base.ref === base),
         }),
-        get: async ({ pull_number }) => ({ data: pr(pull_number) }),
+        // readsAs holds fields for the next reads, for example before GitHub
+        // has computed mergeability.
+        get: async ({ pull_number }) => {
+          const next = pr(pull_number).readsAs?.shift()
+          return { data: next ? { ...pr(pull_number), ...next } : pr(pull_number) }
+        },
         listCommits: async ({ pull_number }) => ({ data: pr(pull_number).commits }),
         listFiles: async ({ pull_number }) => ({ data: pr(pull_number).files }),
         listReviews: async ({ pull_number }) => ({ data: [...pr(pull_number).reviews] }),
@@ -1035,6 +1040,7 @@ describe('selectCopilotFixCandidate', () => {
   async function select(pulls, { requested = '1', instruction = '', context = scheduled, ...options } = {}) {
     const fake = fakeGitHub({ pulls, ...options })
     const core = fakeCore()
+    const pauses = []
     await selectCopilotFixCandidate({
       github: fake.actions,
       context,
@@ -1043,8 +1049,9 @@ describe('selectCopilotFixCandidate', () => {
       instruction,
       defaultBranch: 'main',
       workflowFile: 'dependabot-copilot-fix.lock.yml',
+      wait: async (ms) => pauses.push(ms),
     })
-    return { writes: fake.writes, core }
+    return { writes: fake.writes, core, pauses }
   }
 
   // Fixed texts: the trigger goes into the agent's prompt.
@@ -1281,6 +1288,16 @@ describe('selectCopilotFixCandidate', () => {
       assert.match(later.writes.comments[0].body, /Kommenter `@dependabot recreate`/)
       const again = await select([pull], { requested: '' })
       assert.deepEqual(again.writes.comments, [])
+    })
+
+    it('reads the PR again until GitHub has computed the conflict', async () => {
+      const pull = conflicted()
+      const unknown = { mergeable: null, mergeable_state: 'unknown' }
+      pull.mergeable = false
+      pull.readsAs = [unknown, unknown]
+      const { writes, pauses } = await select([pull], { requested: '' })
+      assert.deepEqual(written(writes), ['@dependabot recreate'])
+      assert.deepEqual(pauses, [3000, 3000])
     })
 
     it('treats an empty commit from a person as no change', async () => {
