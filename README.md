@@ -42,7 +42,7 @@ Dette repoet samler reusable workflows og composite actions for Team eSyfo sine 
 - [docs/jvm-app.md](docs/jvm-app.md) — oppsett for `jar-app.yaml`; **Legacy!**: `boot-jar-app.yaml`
 - [docs/gradle-dependency-submission.md](docs/gradle-dependency-submission.md) — oppsett for `gradle-dependency-submission.yaml`
 - [docs/dependabot-automerge.md](docs/dependabot-automerge.md) — oppsett for `dependabot-automerge-v2.yaml` og migrering fra v1
-- [docs/dependabot-copilot-fix.md](docs/dependabot-copilot-fix.md) — pilot der Copilot retter Dependabot-PR-er som v2 overlater til et menneske
+- [docs/dependabot-copilot-fix.md](docs/dependabot-copilot-fix.md) — workflow der Copilot retter Dependabot-PR-er som v2 overlater til et menneske
 - [docs/gradle-constraint-check.md](docs/gradle-constraint-check.md) — oppsett for `gradle-constraint-check.yaml`
 - [docs/shared-files.md](docs/shared-files.md) — avvikssjekk og utrulling av delte filer, og oppsett av GitHub-appene
 
