@@ -11,6 +11,10 @@ on:
       profile:
         required: true
         type: string
+      java-version:
+        required: false
+        type: string
+        default: '25'
     outputs:
       head-sha:
         value: ${{ jobs.verdict.outputs.head }}
@@ -130,7 +134,7 @@ jobs:
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
-          java-version: '25'
+          java-version: ${{ inputs.java-version }}
       - name: Bygg og test den validerte PR-committen
         id: build
         working-directory: project
@@ -138,6 +142,8 @@ jobs:
           HEAD_SHA: ${{ needs.select.outputs.head }}
           BASE_SHA: ${{ needs.select.outputs.base }}
           PROFILE: ${{ inputs.profile }}
+          # Som i build-next-app. Appene kan kreve versjonen ved bygg.
+          NEXT_PUBLIC_VERSION: ${{ needs.select.outputs.head }}
           pnpm_config_cache_dir: ${{ runner.temp }}/validation-package-cache
           COREPACK_ENV_FILE: '0'
           COREPACK_DEFAULT_TO_LATEST: '0'
@@ -196,7 +202,7 @@ jobs:
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
-          java-version: '25'
+          java-version: ${{ inputs.java-version }}
       - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: ${{ matrix.language }}

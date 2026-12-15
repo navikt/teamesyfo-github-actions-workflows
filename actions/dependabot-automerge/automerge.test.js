@@ -441,9 +441,11 @@ function fakeGitHub({
         },
       },
       checks: {
-        listForRef: async ({ ref }) => ({
-          data: { total_count: byHead(ref).checkRuns.length, check_runs: byHead(ref).checkRuns },
-        }),
+        listForRef: async ({ ref }) => {
+          // pastCheckRuns holds the checks of an earlier head, keyed by SHA.
+          const runs = pulls.find((p) => p.head.sha === ref)?.checkRuns ?? pulls.map((p) => p.pastCheckRuns?.[ref]).find(Boolean) ?? noChecks.checkRuns
+          return { data: { total_count: runs.length, check_runs: runs } }
+        },
       },
       actions: {
         listWorkflowRunsForRepo: async ({ head_sha }) => ({ data: { workflow_runs: byHead(head_sha).workflowRuns } }),
@@ -1037,7 +1039,7 @@ describe('selectCopilotFixCandidate', () => {
     ...extra,
   })
 
-  async function select(pulls, { requested = '1', instruction = '', context = scheduled, ...options } = {}) {
+  async function select(pulls, { requested = '1', instruction = '', context = scheduled, now, ...options } = {}) {
     const fake = fakeGitHub({ pulls, ...options })
     const core = fakeCore()
     const pauses = []
@@ -1050,6 +1052,7 @@ describe('selectCopilotFixCandidate', () => {
       defaultBranch: 'main',
       workflowFile: 'dependabot-copilot-fix.lock.yml',
       wait: async (ms) => pauses.push(ms),
+      ...(now && { now }),
     })
     return { writes: fake.writes, core, pauses }
   }
@@ -1229,9 +1232,59 @@ describe('selectCopilotFixCandidate', () => {
       assert.equal(core.outputs.previous_fix, `${OLDER}...${RERUN}`)
     })
 
-    it('skips a draft whose analysis pushed nothing when Dependabot rebases the same update', async () => {
-      const { core } = await select([recreated(OLDER)])
+    it('waits with the lost fix until Dependabot has resolved the conflict', async () => {
+      const { core } = await select([{ ...recreated(FIXED), mergeable: false, mergeable_state: 'dirty' }])
       assert.deepEqual(core.outputs, {})
+      assert.match(core.logs.join('\n'), /venter på at Dependabot løser konflikten/)
+    })
+
+    const rebasedTrigger = 'Dependabot har rebaset PR-en etter forrige vurdering, som ikke gjorde den klar for review'
+
+    it('analyses a draft again when Dependabot rebased the same update and CI is green', async () => {
+      const { core } = await select([recreated(OLDER)])
+      assert.equal(core.outputs.trigger, rebasedTrigger)
+      assert.equal(core.outputs.previous_fix, undefined)
+    })
+
+    it('analyses a rebased draft again also when v2 could merge the update', async () => {
+      const pull = recreated(OLDER)
+      const minor = { ...pull.commits[0], commit: { message: dependabotMessage({ name: 'left-pad', version: '1.0.1', updateType: MINOR }) } }
+      const { core } = await select([{ ...pull, commits: [minor], pastCommits: [{ ...earlierCommit('1.0.1'), commit: minor.commit }] }])
+      assert.equal(core.outputs.trigger, rebasedTrigger)
+    })
+
+    const waiting = [
+      ['CI is red', { checkRuns: [{ name: 'Analyze', status: 'completed', conclusion: 'failure' }] }, /CI er rød etter rebasen/],
+      ['CI is still running', { checkRuns: [{ name: 'build', status: 'in_progress', conclusion: null }] }, /venter på at CI blir ferdig/],
+      ['CI has not started', { checkRuns: [] }, /venter på at CI blir ferdig/],
+      ['the rebase left a conflict', { mergeable: false, mergeable_state: 'dirty' }, /venter på at Dependabot løser konflikten/],
+    ]
+    for (const [name, overrides, reason] of waiting) {
+      it(`waits with a rebased draft when ${name}`, async () => {
+        const { core } = await select([{ ...recreated(OLDER), ...overrides }])
+        assert.deepEqual(core.outputs, {})
+        assert.match(core.logs.join('\n'), reason)
+      })
+    }
+
+    it('skips a rebased PR that an assessment already made ready', async () => {
+      const { core } = await select([{ ...recreated(OLDER), draft: false }])
+      assert.deepEqual(core.outputs, {})
+    })
+
+    it('leaves a rebased draft alone when the analysis asked for manual follow-up with green CI', async () => {
+      const pull = recreated(OLDER)
+      pull.issueComments[0].body = pull.issueComments[0].body.replace(' ready -->', ' manual -->')
+      const { core } = await select([pull])
+      assert.deepEqual(core.outputs, {})
+    })
+
+    it('analyses a rebased draft again when CI was red on the analysed head and is green now', async () => {
+      const pull = recreated(OLDER)
+      pull.issueComments[0].body = pull.issueComments[0].body.replace(' ready -->', ' manual -->')
+      pull.pastCheckRuns = { [OLDER]: [{ name: 'Analyze (java-kotlin)', status: 'completed', conclusion: 'failure' }] }
+      const { core } = await select([pull])
+      assert.equal(core.outputs.trigger, rebasedTrigger)
     })
 
     it('keeps the lost fix for /copilot-fix after a new analysis failed', async () => {
@@ -1274,22 +1327,17 @@ describe('selectCopilotFixCandidate', () => {
     }
     const written = (writes) => writes.comments.map((comment) => comment.body)
 
-    // Dependabot ignores @dependabot recreate from github-actions[bot], so the
-    // workflow never writes the command itself.
-    const asksPersonToRecreate = (writes) => {
-      assert.equal(writes.comments.length, 1)
-      assert.ok(writes.comments[0].body.startsWith(`<!-- copilot-fix-refresh ${FIX} -->\n`))
-      assert.match(writes.comments[0].body, /Kommenter `@dependabot recreate`\. Copilot gjør da rettelsen på nytt/)
-      assert.doesNotMatch(writes.comments[0].body, /^@dependabot recreate$/m)
+    // Dependabot ignores @dependabot recreate from github-actions[bot] and does
+    // not rebase a PR with commits from others. The selector plans a reset to
+    // Dependabot's commit instead, which the job reset_conflicts carries out.
+    const plansReset = ({ core, writes }) => {
+      assert.deepEqual(JSON.parse(core.outputs.resets), [{ number: 1, ref: 'dependabot/npm_and_yarn/left-pad-1.0.1', head: FIX, target: HEAD }])
+      assert.deepEqual(writes.comments, [])
+      assert.deepEqual(writes.dispatches, [])
     }
 
-    it('asks a person once to recreate a conflicted PR when the fix can be found again', async () => {
-      const pull = conflicted()
-      const first = await select([pull], { requested: '' })
-      asksPersonToRecreate(first.writes)
-      assert.deepEqual(first.writes.dispatches, [])
-      const again = await select([pull], { requested: '' })
-      assert.deepEqual(again.writes.comments, [])
+    it('plans a reset to Dependabot’s commit when the fix can be found again', async () => {
+      plansReset(await select([conflicted()], { requested: '' }))
     })
 
     it('reads the PR again until GitHub has computed the conflict', async () => {
@@ -1297,14 +1345,13 @@ describe('selectCopilotFixCandidate', () => {
       const unknown = { mergeable: null, mergeable_state: 'unknown' }
       pull.mergeable = false
       pull.readsAs = [unknown, unknown]
-      const { writes, pauses } = await select([pull], { requested: '' })
-      asksPersonToRecreate(writes)
-      assert.deepEqual(pauses, [3000, 3000])
+      const result = await select([pull], { requested: '' })
+      plansReset(result)
+      assert.deepEqual(result.pauses, [3000, 3000])
     })
 
     it('treats an empty commit from a person as no change', async () => {
-      const { writes } = await select([conflicted({ human: humanCommit([]) })], { requested: '' })
-      asksPersonToRecreate(writes)
+      plansReset(await select([conflicted({ human: humanCommit([]) })], { requested: '' }))
     })
 
     const kept = [
@@ -1313,8 +1360,9 @@ describe('selectCopilotFixCandidate', () => {
       ['validated another head than the current one', conflicted({ handoff: HEAD }), /kan ikke finne Copilot-rettelsen/],
     ]
     for (const [name, pull, reason] of kept) {
-      it(`warns once about a recreate that ${name}`, async () => {
-        const { writes } = await select([pull], { requested: '' })
+      it(`asks a person once to resolve a conflict when a reset ${name}`, async () => {
+        const { writes, core } = await select([pull], { requested: '' })
+        assert.equal(core.outputs.resets, undefined)
         assert.equal(writes.comments.length, 1)
         assert.ok(writes.comments[0].body.startsWith(`<!-- copilot-fix-refresh ${FIX} -->\n`))
         assert.match(writes.comments[0].body, reason)
@@ -1323,6 +1371,48 @@ describe('selectCopilotFixCandidate', () => {
         assert.deepEqual(again.writes.comments, [])
       })
     }
+
+    describe('after a reset', () => {
+      // The job reset_conflicts set the branch back from FIX to Dependabot's commit.
+      const reset = (created_at) => {
+        const pull = major({ labels: [{ name: 'copilot-fix' }], draft: true, mergeable: false, mergeable_state: 'dirty' })
+        const comment = { user: { login: ACTIONS }, created_at, body: `<!-- copilot-fix-reset ${FIX} ${HEAD} -->\nPR-en fikk konflikt.` }
+        return { ...pull, issueComments: [comment] }
+      }
+      const now = new Date('2026-12-10T12:00:00Z')
+
+      it('waits for Dependabot to resolve the conflict', async () => {
+        const { writes, core } = await select([reset('2026-12-09T12:00:00Z')], { requested: '', now })
+        assert.deepEqual(writes.comments, [])
+        assert.equal(core.outputs.resets, undefined)
+      })
+
+      it('asks a person once for a rebase when Dependabot has not resolved it in two days', async () => {
+        const pull = reset('2026-12-08T11:59:59Z')
+        const first = await select([pull], { requested: '', now })
+        assert.equal(first.writes.comments.length, 1)
+        assert.ok(written(first.writes)[0].startsWith(`<!-- copilot-fix-refresh ${HEAD} -->\n`))
+        assert.match(written(first.writes)[0], /Kommenter `@dependabot rebase`/)
+        const again = await select([pull], { requested: '', now })
+        assert.deepEqual(again.writes.comments, [])
+      })
+
+      it('leaves a conflict that no reset caused to Dependabot', async () => {
+        const pull = { ...reset('2026-12-01T00:00:00Z'), issueComments: [] }
+        const { writes } = await select([pull], { requested: '', now })
+        assert.deepEqual(writes.comments, [])
+      })
+
+      it('asks a person for a rebase at once when only the fix had the conflict', async () => {
+        const pull = { ...reset('2026-12-10T11:00:00Z'), mergeable: true, mergeable_state: 'blocked' }
+        const first = await select([pull], { requested: '', now })
+        assert.equal(first.writes.comments.length, 1)
+        assert.match(written(first.writes)[0], /lå i Copilot-rettelsen/)
+        assert.match(written(first.writes)[0], /Kommenter `@dependabot rebase`/)
+        const again = await select([pull], { requested: '', now })
+        assert.deepEqual(again.writes.comments, [])
+      })
+    })
 
     const validated = (checks = 'feilet', overrides = {}) =>
       analysed(HEAD, {

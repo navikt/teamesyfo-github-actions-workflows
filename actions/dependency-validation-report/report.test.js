@@ -23,7 +23,7 @@ function fixture({ verdict = 'ready', initial = sha, draft = true, head = sha } 
   const writes = []
   const github = { paginate: async () => [], rest: {
     pulls: { get: async () => ({ data: structuredClone(pull) }) },
-    actions: { getWorkflowRun: async () => ({ data: analysisRun }) },
+    actions: { getWorkflowRun: async () => ({ data: analysisRun }), listWorkflowRunsForRepo: async () => ({ data: { workflow_runs: [] } }) },
     issues: { getComment: async () => ({ data: structuredClone(comment) }),
       updateComment: async ({ body }) => { comment.body = body; writes.push('comment') } },
   }, graphql: async mutation => {
@@ -125,4 +125,47 @@ test('a newer authenticated assessment on the same commit takes precedence', asy
   f.github.paginate = async () => [next]
   await f.invoke()
   assert.deepEqual(f.writes, [])
+})
+
+// A push with GITHUB_TOKEN leaves PR CI waiting for approval.
+function waitingCi(f, { rules = [{ type: 'merge_queue' }], checks = [] } = {}) {
+  const created = []
+  f.github.rest.actions.listWorkflowRunsForRepo = async ({ head_sha, status }) =>
+    ({ data: { workflow_runs: head_sha === sha && status === 'action_required' ? [{ event: 'pull_request' }] : [] } })
+  f.github.rest.repos = { getBranchRules: async () => ({ data: [...rules, { type: 'required_status_checks', parameters: { required_status_checks: [
+    { context: 'jar-app / Merge gate', integration_id: 15368 }, { context: 'Test and lint' }, { context: 'Sonar', integration_id: 9 }] } }] }) }
+  f.github.rest.checks = { listForRef() {}, create: async (check) => { created.push(check); f.writes.push('check') } }
+  f.github.paginate = async method => method === f.github.rest.checks.listForRef ? checks : []
+  return created
+}
+
+test('a ready PR whose CI awaits approval gets the missing required Actions checks from the merge queue rule', async () => {
+  const f = fixture({ initial: other })
+  const created = waitingCi(f, { checks: [{ name: 'Test and lint' }] })
+  await f.invoke()
+  assert.deepEqual(f.writes, ['check', 'comment', 'ready'])
+  assert.deepEqual(created.map(({ name, head_sha, conclusion }) => ({ name, head_sha, conclusion })),
+    [{ name: 'jar-app / Merge gate', head_sha: sha, conclusion: 'success' }])
+  assert.match(f.comment.body, /Vanlig CI på PR-en venter på godkjenning/)
+  assert.match(f.comment.body, /merge-køen kjører full CI/)
+})
+
+test('without permission to create checks the PR becomes ready without them, as before', async () => {
+  const f = fixture({ initial: other })
+  waitingCi(f)
+  f.github.rest.checks.create = async () => { throw Object.assign(new Error('Resource not accessible by integration'), { status: 403 }) }
+  await f.invoke()
+  assert.deepEqual(f.writes, ['comment', 'ready'])
+  assert.ok(!f.comment.body.includes('venter på godkjenning'))
+})
+
+test('no required check is set green without a merge queue, for a PR that stays draft or after a newer report', async () => {
+  for (const [rules, verdict, newer] of [[[], 'ready', false], [undefined, 'manual', false], [undefined, 'ready', true]]) {
+    const f = fixture({ initial: other, verdict })
+    waitingCi(f, { rules })
+    if (newer) f.comment.body = updateBody(f.comment.body, 'nyere', '103', '1')
+    await f.invoke()
+    assert.ok(!f.writes.includes('check'))
+    assert.ok(!f.comment.body.includes('venter på godkjenning'))
+  }
 })

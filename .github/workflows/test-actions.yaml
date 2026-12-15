@@ -35,7 +35,7 @@ jobs:
         run: node --test actions/dependabot-automerge/automerge.test.js actions/dependabot-automerge/copilot-fix/package-json.test.js
 
       - name: Test dependency validation reporting
-        run: node --test actions/dependency-validation-report/report.test.js .github/scripts/test-night-handoff.cjs
+        run: node --test actions/dependency-validation-report/report.test.js .github/scripts/test-night-handoff.cjs .github/scripts/test-reset-conflicts.cjs
 
       - name: Test CodeQL pull request alerts
         run: node --test .github/scripts/dependency-validation/open-alerts.test.cjs .github/scripts/dependency-validation/code-scanning.test.cjs

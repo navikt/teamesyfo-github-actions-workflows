@@ -657,7 +657,7 @@ const RED_CI_CONCLUSIONS = new Set(['failure', 'timed_out', 'startup_failure'])
 // the workflow for the oldest Dependabot PR that qualifies. A PR qualifies when
 // CI is red on its head, or when the automerge policy leaves the update for a
 // human. The newest Copilot review of the same update, if any, is context.
-async function selectCopilotFixCandidate({ github, context, core, requested, instruction = '', defaultBranch, workflowFile, wait = pause }) {
+async function selectCopilotFixCandidate({ github, context, core, requested, instruction = '', defaultBranch, workflowFile, wait = pause, now = new Date() }) {
   const { owner, repo } = context.repo
   if (context.eventName === 'issue_comment') {
     await startCopilotFixFromCommand({ github, context, core, defaultBranch, workflowFile })
@@ -671,7 +671,8 @@ async function selectCopilotFixCandidate({ github, context, core, requested, ins
   if (!requested) {
     const open = (await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', sort: 'created', direction: 'asc', per_page: 100 }))
       .filter((pull) => pull.user?.login === DEPENDABOT_LOGIN)
-    await maintainAnalysedPullRequests({ github, core, owner, repo, defaultBranch, pulls: open, wait })
+    const resets = await maintainAnalysedPullRequests({ github, core, owner, repo, defaultBranch, pulls: open, wait, now })
+    if (resets.length > 0) core.setOutput('resets', JSON.stringify(resets))
     numbers = open.map((pull) => pull.number)
   }
   for (const number of numbers) {
@@ -681,7 +682,7 @@ async function selectCopilotFixCandidate({ github, context, core, requested, ins
     // even when the agent has handled it before.
     const { reason, trigger, detail, reviewId, previousFix } = instruction
       ? await assessInstructedPullRequest({ api, pull, defaultBranch })
-      : await assessCopilotFixCandidate({ api, pull, defaultBranch })
+      : await assessCopilotFixCandidate({ api, pull, defaultBranch, wait })
     if (reason) {
       core.info(`PR #${number} hoppes over: ${reason}.`)
       continue
@@ -710,8 +711,9 @@ async function selectCopilotFixCandidate({ github, context, core, requested, ins
 }
 
 const LOST_FIX_TRIGGER = 'Dependabot har laget PR-en på nytt uten den tidligere rettelsen'
+const REBASED_TRIGGER = 'Dependabot har rebaset PR-en etter forrige vurdering, som ikke gjorde den klar for review'
 
-async function assessCopilotFixCandidate({ api, pull, defaultBranch }) {
+async function assessCopilotFixCandidate({ api, pull, defaultBranch, wait = pause }) {
   // In automatic mode an analysed PR stays a draft until the validation has
   // passed, so the label decides whether a draft can be analysed again.
   const labelled = hasCopilotFixLabel(pull)
@@ -727,20 +729,38 @@ async function assessCopilotFixCandidate({ api, pull, defaultBranch }) {
   const head = commits.find((commit) => commit.sha === pull.head.sha)
   if (!head) return { reason: `head-commiten ${pull.head.sha} er ikke blant commitene, PR-en endret seg under valget` }
   let previousFix = null
+  let rebased = false
   if (labelled) {
-    const analysed = await assessAnalysedPullRequest({ api, head })
+    const analysed = await assessAnalysedPullRequest({ api, pull, head })
     if (analysed.reason) return { reason: analysed.reason }
     previousFix = analysed.previousFix ?? null
+    rebased = Boolean(analysed.rebased)
+    // After a reset the PR keeps its conflict until Dependabot rebases it. An
+    // analysis of that head could not be merged.
+    if (previousFix || rebased) {
+      const current = await readWithMergeability(api, wait)
+      if (current.head.sha !== pull.head.sha) return { reason: 'PR-en endret seg under valget' }
+      if (current.mergeable_state === 'dirty') return { reason: 'venter på at Dependabot løser konflikten med standardbranchen' }
+    }
   }
   const checkRuns = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: pull.head.sha, per_page: 100 })
   const redCi = checkRuns.some((run) => RED_CI_CONCLUSIONS.has(run.conclusion))
+  if (rebased) {
+    // A red check after the rebase most likely fails as in the last
+    // assessment, for example CodeQL before it supports a new Kotlin version.
+    if (checkRuns.length === 0 || checkRuns.some((run) => run.status !== 'completed')) return { reason: 'venter på at CI blir ferdig etter rebasen' }
+    if (redCi) return { reason: 'CI er rød etter rebasen' }
+  }
   const policy = classifyUpdate(parseUpdatedDependencies(head.commit.message), await dependabotEcosystem(api, pull))
-  if (!redCi && policy.automerge && !previousFix) return { reason: `automerge v2 merger oppdateringen selv (${policy.reason})` }
+  // v2 does not merge a draft, so a rebased draft needs a new assessment also
+  // when the policy would let v2 merge it.
+  if (!redCi && policy.automerge && !previousFix && !rebased) return { reason: `automerge v2 merger oppdateringen selv (${policy.reason})` }
   const reviewIds = await findCopilotReviewsOfUpdate({ api, pull, head })
   // The trigger goes into the agent's prompt. It is a fixed text, because the
   // policy reason quotes the commit message, which is upstream data.
   let trigger = 'automerge v2 overlater oppdateringen til et menneske'
   if (redCi) trigger = 'CI feilet på head-commiten'
+  if (rebased) trigger = REBASED_TRIGGER
   if (previousFix) trigger = LOST_FIX_TRIGGER
   return {
     trigger,
@@ -816,7 +836,7 @@ async function lostFix(api, analysis) {
   return null
 }
 
-async function assessAnalysedPullRequest({ api, head }) {
+async function assessAnalysedPullRequest({ api, pull, head }) {
   const analyses = await listAnalyses(api)
   const analysis = analyses.at(-1)
   if (!analysis || analysis.sha === head.sha) return { reason: 'har allerede etiketten copilot-fix' }
@@ -825,9 +845,19 @@ async function assessAnalysedPullRequest({ api, head }) {
   const commit = await getCommitIfExists(api, analysis.sha)
   const key = updateKey(parseUpdatedDependencies(head.commit.message))
   if (commit && key && updateKey(parseUpdatedDependencies(commit.commit.message)) === key) {
+    // The PR stayed a draft. The rebased head may now pass when the analysis
+    // recommended review, for example after a conflict, or when CI was red on
+    // the analysed head, for example because a CI tool did not yet support the
+    // update. Other assessments stay as they are until the update changes.
+    if (pull.draft && (validationHandoff(analysis.body)?.verdict === 'ready' || (await hadRedCi(api, analysis.sha)))) return { rebased: true }
     return { reason: 'har allerede etiketten copilot-fix, og Dependabot har ikke endret oppdateringen' }
   }
   return {}
+}
+
+async function hadRedCi({ github, owner, repo }, ref) {
+  const runs = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref, per_page: 100 })
+  return runs.some((run) => RED_CI_CONCLUSIONS.has(run.conclusion))
 }
 
 async function assessInstructedPullRequest({ api, pull, defaultBranch }) {
@@ -865,66 +895,110 @@ async function readWithMergeability({ github, owner, repo, pull_number }, wait) 
 
 // Runs in the scheduled selection, before any AI. Keeps analysed PRs moving
 // without a new analysis. A failure on one PR is a warning, so it does not stop
-// the selection.
-async function maintainAnalysedPullRequests({ github, core, owner, repo, defaultBranch, pulls, wait }) {
+// the selection. Returns the PRs that the job reset_conflicts should set back
+// to Dependabot's commit, because the selector has no write access to code.
+async function maintainAnalysedPullRequests({ github, core, owner, repo, defaultBranch, pulls, wait, now = new Date() }) {
+  const resets = []
   for (const listed of pulls.filter(hasCopilotFixLabel)) {
     const api = { github, owner, repo, pull_number: listed.number }
     try {
       const pull = await readWithMergeability(api, wait)
       if (copilotFixPullRequestProblem(pull, defaultBranch, { allowDraft: true })) continue
-      if (pull.mergeable_state === 'dirty') await explainConflict({ api, core, pull, defaultBranch })
-      else if (pull.draft) await validateAgain({ api, core, pull, defaultBranch })
+      if (pull.mergeable_state === 'dirty') {
+        const reset = await handleConflict({ api, core, pull, defaultBranch, now })
+        if (reset && resets.length < MAX_RESETS) resets.push(reset)
+      } else if (pull.draft) {
+        if (pull.mergeable === true) await remindAfterReset({ api, core, pull, now, defaultBranch, conflict: false })
+        await validateAgain({ api, core, pull, defaultBranch })
+      }
     } catch (error) {
       core.warning(`PR #${listed.number}: ${error.message}`)
     }
   }
+  return resets
 }
 
+const MAX_RESETS = 10
+const RESET_MARKER = /^<!-- copilot-fix-reset ([0-9a-f]{40}) ([0-9a-f]{40}) -->$/
+const RESET_PATIENCE_MS = 2 * 24 * 60 * 60 * 1000
+
 // Dependabot stops rebasing a PR once someone else has pushed to it, and it
-// ignores @dependabot recreate from github-actions[bot]. After a fix from the
-// agent, a person must therefore ask Dependabot for a new PR. The selector
-// then analyses it again, with the lost fix as a starting point. The comment
-// says when that fix cannot be found again, or when a recreate would discard
-// a change from a person.
-async function explainConflict({ api, core, pull, defaultBranch }) {
+// ignores @dependabot recreate from github-actions[bot]. When the agent's fix
+// can be found again, the PR is set back to Dependabot's own commit. Dependabot
+// then resolves the conflict as for any of its PRs, and the selector analyses
+// the new head with the lost fix as a starting point. Otherwise a person is
+// asked to follow up, for example when a reset would discard a change from a
+// person.
+async function handleConflict({ api, core, pull, defaultBranch, now }) {
   const { github, owner, repo, pull_number } = api
   const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number, per_page: 100 })
-  if (commits.every((commit) => commit.author?.login === DEPENDABOT_LOGIN)) return
+  if (commits.every((commit) => commit.author?.login === DEPENDABOT_LOGIN)) {
+    await remindAfterReset({ api, core, pull, now, defaultBranch, conflict: true })
+    return null
+  }
+  const { target, blocker } = await resetTarget({ api, pull, commits })
+  if (target) {
+    core.info(`PR #${pull_number} har konflikt. Setter den tilbake til Dependabots commit ${target}, så Dependabot kan løse konflikten.`)
+    return { number: pull_number, ref: pull.head.ref, head: pull.head.sha, target }
+  }
   const head = commits.find((commit) => commit.sha === pull.head.sha)
   const since = Date.parse(head?.commit?.committer?.date)
-  if (!Number.isFinite(since)) return
+  if (!Number.isFinite(since)) return null
   const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pull_number, per_page: 100 })
   const marker = `<!-- copilot-fix-refresh ${pull.head.sha} -->`
   const explained = comments.some(
     (comment) => comment.user?.login === GITHUB_ACTIONS_LOGIN && Date.parse(comment.created_at) >= since && comment.body?.split('\n').includes(marker),
   )
-  if (explained) return
-  const conflict = `PR-en har konflikt med \`${defaultBranch}\`.`
-  const blocker = await recreateBlocker({ api, pull, commits })
-  const advice = blocker
-    ? [`${conflict} ${blocker}`, '', `Løs konflikten, eller kommenter \`${RECREATE_COMMAND}\` og deretter \`/copilot-fix\` for en ny vurdering.`]
-    : [
-        `${conflict} Dependabot oppdaterer den ikke selv etter Copilot-rettelsen.`,
-        '',
-        `Kommenter \`${RECREATE_COMMAND}\`. Copilot gjør da rettelsen på nytt i neste nattlige kjøring, med den forrige rettelsen som utgangspunkt.`,
-      ]
-  await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body: [marker, ...advice].join('\n') })
+  if (explained) return null
+  const body = [
+    marker,
+    `PR-en har konflikt med \`${defaultBranch}\`. ${blocker}`,
+    '',
+    `Løs konflikten, eller kommenter \`${RECREATE_COMMAND}\` og deretter \`/copilot-fix\` for en ny vurdering.`,
+  ]
+  await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body: body.join('\n') })
   core.info(`PR #${pull_number} har konflikt. Ba et menneske følge opp.`)
+  return null
 }
 
-// Why a recreate would lose something that the selector cannot give back.
-async function recreateBlocker({ api, pull, commits }) {
+// The commit to reset to, or why a reset would lose something that the
+// selector cannot give back.
+async function resetTarget({ api, pull, commits }) {
   const { github, owner, repo } = api
   const others = commits.filter((commit) => ![DEPENDABOT_LOGIN, GITHUB_ACTIONS_LOGIN].includes(commit.author?.login))
   for (const commit of others) {
     const { data } = await github.rest.repos.getCommit({ owner, repo, ref: commit.sha })
-    if (data.files?.length !== 0) return `Den har endringer fra et menneske, som \`${RECREATE_COMMAND}\` ville forkastet.`
+    if (data.files?.length !== 0) return { blocker: 'Den har endringer fra et menneske, som workflowen ikke kan legge inn igjen.' }
   }
   const analysis = latestHandoff(await listAnalyses(api))
-  if (validationHandoff(analysis?.body ?? '')?.head !== pull.head.sha || !(await lostFix(api, analysis))) {
-    return `Workflowen kan ikke finne Copilot-rettelsen igjen etter \`${RECREATE_COMMAND}\`.`
+  const fix = validationHandoff(analysis?.body ?? '')?.head === pull.head.sha && (await lostFix(api, analysis))
+  const target = fix && fix.split('...')[0]
+  if (!target || !commits.some((commit) => commit.sha === target)) {
+    return { blocker: 'Workflowen kan ikke finne Copilot-rettelsen igjen etter en ny PR fra Dependabot.' }
   }
-  return null
+  return { target }
+}
+
+// The job reset_conflicts writes the reset marker. Dependabot rebases a PR
+// whose own commit has a conflict. If it has not done so after two days, for
+// example because it stops rebasing PRs that are older than 30 days, a person
+// is asked once to request it. When Dependabot's commit has no conflict, only
+// the fix had one, and Dependabot will not rebase on its own. A person is then
+// asked at once, because the fix would conflict again on the same commit.
+async function remindAfterReset({ api, core, pull, now, defaultBranch, conflict }) {
+  const { github, owner, repo, pull_number } = api
+  const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pull_number, per_page: 100 })
+  const own = comments.filter((comment) => comment.user?.login === GITHUB_ACTIONS_LOGIN)
+  const reset = own.findLast((comment) => comment.body?.split('\n').some((line) => line.match(RESET_MARKER)?.[2] === pull.head.sha))
+  if (!reset || (conflict && now.getTime() - Date.parse(reset.created_at) < RESET_PATIENCE_MS)) return
+  const marker = `<!-- copilot-fix-refresh ${pull.head.sha} -->`
+  if (own.some((comment) => comment.body?.split('\n').includes(marker))) return
+  const reason = conflict
+    ? 'Dependabot har ikke løst konflikten to døgn etter at workflowen satte PR-en tilbake til Dependabots commit.'
+    : `Konflikten med \`${defaultBranch}\` lå i Copilot-rettelsen, ikke i Dependabots commit. Dependabot rebaser derfor ikke PR-en selv.`
+  const body = [marker, reason, '', `Kommenter \`@dependabot rebase\`. Copilot legger deretter inn rettelsen på nytt oppå siste \`${defaultBranch}\`.`]
+  await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body: body.join('\n') })
+  core.info(`PR #${pull_number} trenger en rebase fra Dependabot etter tilbakestillingen. Ba et menneske be om den.`)
 }
 
 // An assessment that the validation could not confirm because CI was red or
