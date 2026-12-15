@@ -907,7 +907,10 @@ async function maintainAnalysedPullRequests({ github, core, owner, repo, default
       if (pull.mergeable_state === 'dirty') {
         const reset = await handleConflict({ api, core, pull, defaultBranch, now })
         if (reset && resets.length < MAX_RESETS) resets.push(reset)
-      } else if (pull.draft) await validateAgain({ api, core, pull, defaultBranch })
+      } else if (pull.draft) {
+        if (pull.mergeable === true) await remindAfterReset({ api, core, pull, now, defaultBranch, conflict: false })
+        await validateAgain({ api, core, pull, defaultBranch })
+      }
     } catch (error) {
       core.warning(`PR #${listed.number}: ${error.message}`)
     }
@@ -930,7 +933,7 @@ async function handleConflict({ api, core, pull, defaultBranch, now }) {
   const { github, owner, repo, pull_number } = api
   const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number, per_page: 100 })
   if (commits.every((commit) => commit.author?.login === DEPENDABOT_LOGIN)) {
-    await remindAfterReset({ api, core, pull, now })
+    await remindAfterReset({ api, core, pull, now, defaultBranch, conflict: true })
     return null
   }
   const { target, blocker } = await resetTarget({ api, pull, commits })
@@ -976,26 +979,26 @@ async function resetTarget({ api, pull, commits }) {
   return { target }
 }
 
-// The job reset_conflicts writes the reset marker. Dependabot normally
-// rebases a conflicted PR within hours. If it has not done so after two days,
-// for example because it stops rebasing PRs that are older than 30 days, a
-// person is asked once to request it.
-async function remindAfterReset({ api, core, pull, now }) {
+// The job reset_conflicts writes the reset marker. Dependabot rebases a PR
+// whose own commit has a conflict. If it has not done so after two days, for
+// example because it stops rebasing PRs that are older than 30 days, a person
+// is asked once to request it. When Dependabot's commit has no conflict, only
+// the fix had one, and Dependabot will not rebase on its own. A person is then
+// asked at once, because the fix would conflict again on the same commit.
+async function remindAfterReset({ api, core, pull, now, defaultBranch, conflict }) {
   const { github, owner, repo, pull_number } = api
   const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pull_number, per_page: 100 })
   const own = comments.filter((comment) => comment.user?.login === GITHUB_ACTIONS_LOGIN)
   const reset = own.findLast((comment) => comment.body?.split('\n').some((line) => line.match(RESET_MARKER)?.[2] === pull.head.sha))
-  if (!reset || now.getTime() - Date.parse(reset.created_at) < RESET_PATIENCE_MS) return
+  if (!reset || (conflict && now.getTime() - Date.parse(reset.created_at) < RESET_PATIENCE_MS)) return
   const marker = `<!-- copilot-fix-refresh ${pull.head.sha} -->`
   if (own.some((comment) => comment.body?.split('\n').includes(marker))) return
-  const body = [
-    marker,
-    'Dependabot har ikke løst konflikten to døgn etter at workflowen satte PR-en tilbake til Dependabots commit.',
-    '',
-    'Kommenter `@dependabot rebase`. Copilot legger deretter inn rettelsen på nytt.',
-  ]
+  const reason = conflict
+    ? 'Dependabot har ikke løst konflikten to døgn etter at workflowen satte PR-en tilbake til Dependabots commit.'
+    : `Konflikten med \`${defaultBranch}\` lå i Copilot-rettelsen, ikke i Dependabots commit. Dependabot rebaser derfor ikke PR-en selv.`
+  const body = [marker, reason, '', `Kommenter \`@dependabot rebase\`. Copilot legger deretter inn rettelsen på nytt oppå siste \`${defaultBranch}\`.`]
   await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body: body.join('\n') })
-  core.info(`PR #${pull_number} har fortsatt konflikt etter tilbakestillingen. Ba et menneske be om en rebase.`)
+  core.info(`PR #${pull_number} trenger en rebase fra Dependabot etter tilbakestillingen. Ba et menneske be om den.`)
 }
 
 // An assessment that the validation could not confirm because CI was red or

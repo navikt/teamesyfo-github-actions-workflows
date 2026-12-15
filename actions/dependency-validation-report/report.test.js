@@ -143,17 +143,27 @@ test('a ready PR whose CI awaits approval gets the missing required Actions chec
   const f = fixture({ initial: other })
   const created = waitingCi(f, { checks: [{ name: 'Test and lint' }] })
   await f.invoke()
-  assert.deepEqual(f.writes, ['comment', 'ready', 'check'])
+  assert.deepEqual(f.writes, ['check', 'comment', 'ready'])
   assert.deepEqual(created.map(({ name, head_sha, conclusion }) => ({ name, head_sha, conclusion })),
     [{ name: 'jar-app / Merge gate', head_sha: sha, conclusion: 'success' }])
   assert.match(f.comment.body, /Vanlig CI på PR-en venter på godkjenning/)
   assert.match(f.comment.body, /merge-køen kjører full CI/)
 })
 
-test('no required check is set green without a merge queue or for a PR that stays draft', async () => {
-  for (const [rules, verdict] of [[[], 'ready'], [undefined, 'manual']]) {
+test('without permission to create checks the PR becomes ready without them, as before', async () => {
+  const f = fixture({ initial: other })
+  waitingCi(f)
+  f.github.rest.checks.create = async () => { throw Object.assign(new Error('Resource not accessible by integration'), { status: 403 }) }
+  await f.invoke()
+  assert.deepEqual(f.writes, ['comment', 'ready'])
+  assert.ok(!f.comment.body.includes('venter på godkjenning'))
+})
+
+test('no required check is set green without a merge queue, for a PR that stays draft or after a newer report', async () => {
+  for (const [rules, verdict, newer] of [[[], 'ready', false], [undefined, 'manual', false], [undefined, 'ready', true]]) {
     const f = fixture({ initial: other, verdict })
     waitingCi(f, { rules })
+    if (newer) f.comment.body = updateBody(f.comment.body, 'nyere', '103', '1')
     await f.invoke()
     assert.ok(!f.writes.includes('check'))
     assert.ok(!f.comment.body.includes('venter på godkjenning'))

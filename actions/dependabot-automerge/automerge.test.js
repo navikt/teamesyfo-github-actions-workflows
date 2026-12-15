@@ -1402,6 +1402,16 @@ describe('selectCopilotFixCandidate', () => {
         const { writes } = await select([pull], { requested: '', now })
         assert.deepEqual(writes.comments, [])
       })
+
+      it('asks a person for a rebase at once when only the fix had the conflict', async () => {
+        const pull = { ...reset('2026-12-10T11:00:00Z'), mergeable: true, mergeable_state: 'blocked' }
+        const first = await select([pull], { requested: '', now })
+        assert.equal(first.writes.comments.length, 1)
+        assert.match(written(first.writes)[0], /lå i Copilot-rettelsen/)
+        assert.match(written(first.writes)[0], /Kommenter `@dependabot rebase`/)
+        const again = await select([pull], { requested: '', now })
+        assert.deepEqual(again.writes.comments, [])
+      })
     })
 
     const validated = (checks = 'feilet', overrides = {}) =>

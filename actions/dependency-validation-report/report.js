@@ -105,7 +105,8 @@ function updateBody(body, text, run, attempt) {
 // A push with GITHUB_TOKEN leaves PR CI waiting for approval, so a required
 // check never reports. Where a merge queue runs full CI before merge, the
 // validation stands in for the required GitHub Actions checks that are missing.
-// Returns their names.
+// Returns their names. Without permission to read or create checks, the report
+// falls back to leaving the runs for a person to approve.
 async function waitingGate({ github, api, branch, sha }) {
   const { data: { workflow_runs: runs } } = await github.rest.actions.listWorkflowRunsForRepo({ ...api, head_sha: sha, status: 'action_required', per_page: 100 })
   if (!runs.some(run => run.event === 'pull_request')) return []
@@ -117,6 +118,20 @@ async function waitingGate({ github, api, branch, sha }) {
     .map(check => check.context)
   const reported = new Set((await github.paginate(github.rest.checks.listForRef, { ...api, ref: sha, per_page: 100 })).map(run => run.name))
   return [...new Set(required)].filter(name => !reported.has(name))
+}
+
+async function standIn({ github, api, branch, sha, url, info }) {
+  try {
+    const gate = await waitingGate({ github, api, branch, sha })
+    for (const name of gate) {
+      await github.rest.checks.create({ ...api, name, head_sha: sha, status: 'completed', conclusion: 'success', details_url: url,
+        output: { title: 'Erstattet av avhengighetsvalideringen', summary: `[Valideringen](${url}) besto for denne commiten. Vanlig CI venter på godkjenning, og merge-køen kjører full CI før merge.` } })
+    }
+    return gate
+  } catch (error) {
+    info(`Kunne ikke sette påkrevde sjekker: ${error.message}`)
+    return []
+  }
 }
 
 async function report({ github, context, env, info }) {
@@ -161,26 +176,19 @@ async function report({ github, context, env, info }) {
   }
   const url = `${context.serverUrl}/${repository.full_name}/actions/runs/${run}/attempts/${env.GITHUB_RUN_ATTEMPT}`
   const options = { conflict: pull.mergeable === false }
-  const ready = summary(env, assessed, url, options).ready
-  const gate = ready ? await waitingGate({ github, api, branch: repository.default_branch, sha: env.EXPECTED_HEAD }) : []
-  const { body } = summary(env, assessed, url, { ...options, gate })
-  const updated = updateBody(comment.body, body, run, env.GITHUB_RUN_ATTEMPT)
-  if (updated === null) return info('En nyere validering har allerede rapportert.')
+  const { ready, body } = summary(env, assessed, url, options)
+  if (updateBody(comment.body, body, run, env.GITHUB_RUN_ATTEMPT) === null) return info('En nyere validering har allerede rapportert.')
   const latest = await current()
   if (!same(latest)) return info('PR-head endret seg før rapportering.')
+  // The checks exist before the comment names them and the PR becomes ready.
+  const gate = ready ? await standIn({ github, api, branch: repository.default_branch, sha: env.EXPECTED_HEAD, url, info }) : []
+  const updated = updateBody(comment.body, summary(env, assessed, url, { ...options, gate }).body, run, env.GITHUB_RUN_ATTEMPT)
   if (updated !== comment.body) await github.rest.issues.updateComment({ ...commentApi, body: updated })
   const beforeToggle = await current()
   if (!same(beforeToggle)) return info('PR-head endret seg før oppdatering av draft-status.')
-  const toggled = await changeDraft(beforeToggle, !ready)
-  if (!ready) return
-  const after = toggled ? await current() : beforeToggle
-  if (!same(after)) {
-    if (toggled && after.state === 'open') await changeDraft(after, true)
-    return
-  }
-  for (const name of gate) {
-    await github.rest.checks.create({ ...api, name, head_sha: env.EXPECTED_HEAD, status: 'completed', conclusion: 'success', details_url: url,
-      output: { title: 'Erstattet av avhengighetsvalideringen', summary: `[Valideringen](${url}) besto for denne commiten. Vanlig CI venter på godkjenning, og merge-køen kjører full CI før merge.` } })
+  if (await changeDraft(beforeToggle, !ready) && ready) {
+    const after = await current()
+    if (!same(after) && after.state === 'open') await changeDraft(after, true)
   }
 }
 module.exports = { assessment, report, summary, updateBody }
