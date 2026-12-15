@@ -24,9 +24,11 @@ runs:
         scope: "@navikt"
     - name: Set NPM_AUTH_TOKEN
       shell: bash
+      env:
+        TOKEN: ${{ inputs.NPM_AUTH_TOKEN }}
       run: |
-        echo "NPM_AUTH_TOKEN=${{ inputs.NPM_AUTH_TOKEN }}" >> $GITHUB_ENV
-        echo "NODE_AUTH_TOKEN=${{ inputs.NPM_AUTH_TOKEN }}" >> $GITHUB_ENV
+        echo "NPM_AUTH_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+        echo "NODE_AUTH_TOKEN=$TOKEN" >> "$GITHUB_ENV"
     - name: Install dependencies
       shell: bash
       run: pnpm install --frozen-lockfile
