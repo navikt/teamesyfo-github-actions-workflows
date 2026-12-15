@@ -22,13 +22,11 @@ runs:
         # goes in the user-level .npmrc that setup-node writes.
         registry-url: https://npm.pkg.github.com
         scope: "@navikt"
-    - name: Set NPM_AUTH_TOKEN
-      shell: bash
-      env:
-        TOKEN: ${{ inputs.NPM_AUTH_TOKEN }}
-      run: |
-        echo "NPM_AUTH_TOKEN=$TOKEN" >> "$GITHUB_ENV"
-        echo "NODE_AUTH_TOKEN=$TOKEN" >> "$GITHUB_ENV"
     - name: Install dependencies
       shell: bash
+      env:
+        # The token is only set for this step. NODE_AUTH_TOKEN is read by the
+        # user .npmrc (pnpm 12), NPM_AUTH_TOKEN by the repository .npmrc (pnpm 11).
+        NODE_AUTH_TOKEN: ${{ inputs.NPM_AUTH_TOKEN }}
+        NPM_AUTH_TOKEN: ${{ inputs.NPM_AUTH_TOKEN }}
       run: pnpm install --frozen-lockfile
