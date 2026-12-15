@@ -18,9 +18,15 @@ runs:
       with:
         node-version: ${{ inputs.node-version }}
         cache: pnpm
+        # pnpm 12 ignores env variables in the repository .npmrc, so the token
+        # goes in the user-level .npmrc that setup-node writes.
+        registry-url: https://npm.pkg.github.com
+        scope: "@navikt"
     - name: Set NPM_AUTH_TOKEN
       shell: bash
-      run: echo "NPM_AUTH_TOKEN=${{ inputs.NPM_AUTH_TOKEN }}" >> $GITHUB_ENV
+      run: |
+        echo "NPM_AUTH_TOKEN=${{ inputs.NPM_AUTH_TOKEN }}" >> $GITHUB_ENV
+        echo "NODE_AUTH_TOKEN=${{ inputs.NPM_AUTH_TOKEN }}" >> $GITHUB_ENV
     - name: Install dependencies
       shell: bash
       run: pnpm install --frozen-lockfile
