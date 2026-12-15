@@ -216,9 +216,9 @@ jobs:
     if: needs.select.outputs.native == 'absent' && contains(needs.select.outputs.languages, 'java-kotlin')
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Gradle kjører kode fra PR-en, så jobben får ingen pakketoken, som build-jobben.
     permissions:
       contents: read
-      packages: read
     outputs:
       tools: ${{ steps.tools.outputs.tools }}
     steps:
@@ -246,7 +246,6 @@ jobs:
           languages: java-kotlin
           command: ./gradlew testClasses --no-build-cache --no-daemon
           working-directory: project/${{ inputs.gradle-directory || '.' }}
-          github-token: ${{ github.token }}
       - name: Select a CodeQL bundle for both revisions
         id: tools
         env:
@@ -264,9 +263,9 @@ jobs:
     if: always() && needs.select.outputs.native == 'absent' && (needs.codeql-probe.result == 'success' || !contains(needs.select.outputs.languages, 'java-kotlin'))
     runs-on: ubuntu-latest
     timeout-minutes: 50
+    # Gradle kjører kode fra PR-en, så jobben får ingen pakketoken, som build-jobben.
     permissions:
       contents: read
-      packages: read
     strategy:
       fail-fast: false
       matrix:
@@ -294,9 +293,10 @@ jobs:
           dependency-caching: false
       - if: matrix.language == 'java-kotlin'
         working-directory: ${{ inputs.gradle-directory || '.' }}
+        # Samme heap som CodeQL-bygget i jar-app.yaml. Standardheapen gir
+        # OutOfMemoryError i compileKotlin når CodeQL trekker ut koden.
         env:
-          ORG_GRADLE_PROJECT_githubUser: x-access-token
-          ORG_GRADLE_PROJECT_githubPassword: ${{ github.token }}
+          JAVA_OPTS: "-Xmx2g -XX:MaxMetaspaceSize=1g"
         run: ./gradlew testClasses --no-build-cache --no-daemon
       - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:

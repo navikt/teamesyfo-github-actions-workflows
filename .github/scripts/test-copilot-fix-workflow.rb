@@ -355,13 +355,13 @@ class CodeQLKotlinFallbackWorkflowTest < Minitest::Test
     assert_equal "${{ needs.select.outputs.head }}", probe.fetch("steps")[1].fetch("with").fetch("ref")
     assert_includes scan.fetch("needs"), "codeql-probe"
     assert_includes scan.fetch("steps").find { |step| step["uses"].to_s.include?("codeql-action/init@") }.fetch("with").fetch("tools"), "needs.codeql-probe.outputs.tools"
-    assert_equal "read", probe.fetch("permissions").fetch("packages")
+    # The PR's Gradle build runs code from the PR, so it gets no token, as in the build job.
+    assert_equal({ "contents" => "read" }, probe.fetch("permissions"))
     probe_build = probe.fetch("steps").find { |step| step["id"] == "build" }
-    assert_equal "${{ github.token }}", probe_build.fetch("with").fetch("github-token")
-    assert_equal "read", scan.fetch("permissions").fetch("packages")
+    refute probe_build.fetch("with").key?("github-token")
+    assert_equal({ "contents" => "read" }, scan.fetch("permissions"))
     scan_build = scan.fetch("steps").find { |step| step.fetch("run", "").include?("./gradlew testClasses") }
-    assert_equal "x-access-token", scan_build.fetch("env").fetch("ORG_GRADLE_PROJECT_githubUser")
-    assert_equal "${{ github.token }}", scan_build.fetch("env").fetch("ORG_GRADLE_PROJECT_githubPassword")
+    assert_equal({ "JAVA_OPTS" => "-Xmx2g -XX:MaxMetaspaceSize=1g" }, scan_build.fetch("env"))
   end
 end
 
