@@ -3,7 +3,7 @@
 # starter logos already fail one accessibility rule in the reviewed base.
 set -euo pipefail
 report=$RUNNER_TEMP/lint.json
-if corepack pnpm exec biome lint --reporter=json --diagnostic-level=error --max-diagnostics=none . > "$report"; then
+if pnpm exec biome lint --reporter=json --diagnostic-level=error --max-diagnostics=none . > "$report"; then
   exit 0
 else
   status=$?

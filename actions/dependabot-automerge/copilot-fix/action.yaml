@@ -108,5 +108,6 @@ runs:
           ${{ github.action_path }}/package-json.js
           ${{ github.action_path }}/lockfile.sh
           ${{ github.action_path }}/check-pnpm-config.rb
+          ${{ github.action_path }}/node-version.js
         if-no-files-found: error
         retention-days: 7

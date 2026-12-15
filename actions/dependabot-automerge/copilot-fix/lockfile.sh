@@ -49,8 +49,7 @@ case "$tool" in
   # pnpm uses frozen-lockfile in CI, so turn it off explicitly.
   pnpm)
     ruby "$(dirname "$0")/check-pnpm-config.rb"
-    COREPACK_ENV_FILE=0 COREPACK_ENABLE_UNSAFE_CUSTOM_URLS=0 COREPACK_DEFAULT_TO_LATEST=0 \
-      corepack pnpm install --lockfile-only --ignore-scripts --ignore-pnpmfile --no-frozen-lockfile
+    pnpm install --lockfile-only --ignore-scripts --ignore-pnpmfile --no-frozen-lockfile
     ;;
   npm) npm install --package-lock=true --package-lock-only --ignore-scripts --no-audit --no-fund ;;
 esac

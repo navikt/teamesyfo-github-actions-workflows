@@ -16,7 +16,7 @@ on:
         type: string
         default: '25'
       # Profilen pnpm: kommandoene som bygger og tester prosjektet etter
-      # installasjonen, for eksempel `corepack pnpm run lint && corepack pnpm run test`.
+      # installasjonen, for eksempel `pnpm run lint && pnpm run test`.
       command:
         required: false
         type: string
@@ -137,9 +137,17 @@ jobs:
           path: project
           persist-credentials: false
       - if: startsWith(inputs.profile, 'next') || inputs.profile == 'pnpm'
+        id: node_version
+        run: node workflow/actions/dependabot-automerge/copilot-fix/node-version.js project >> "$GITHUB_OUTPUT"
+      - if: startsWith(inputs.profile, 'next') || inputs.profile == 'pnpm'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: project/package.json
+          run_install: false
+      - if: startsWith(inputs.profile, 'next') || inputs.profile == 'pnpm'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: ${{ steps.node_version.outputs.version }}
           package-manager-cache: false
       - name: Finn låste versjoner av GitHub-pakkene
         if: startsWith(inputs.profile, 'next') || inputs.profile == 'pnpm'
@@ -153,9 +161,6 @@ jobs:
         env:
           NPM_AUTH_TOKEN: ${{ github.token }}
           pnpm_config_cache_dir: ${{ runner.temp }}/validation-package-cache
-          COREPACK_ENV_FILE: '0'
-          COREPACK_DEFAULT_TO_LATEST: '0'
-          COREPACK_ENABLE_UNSAFE_CUSTOM_URLS: '0'
         run: bash "$GITHUB_WORKSPACE/workflow/.github/scripts/dependency-validation/prefetch-pnpm.sh"
       - if: startsWith(inputs.profile, 'gradle') || inputs.gradle-directory != ''
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
@@ -174,29 +179,26 @@ jobs:
           # Som i build-next-app. Appene kan kreve versjonen ved bygg.
           NEXT_PUBLIC_VERSION: ${{ needs.select.outputs.head }}
           pnpm_config_cache_dir: ${{ runner.temp }}/validation-package-cache
-          COREPACK_ENV_FILE: '0'
-          COREPACK_DEFAULT_TO_LATEST: '0'
-          COREPACK_ENABLE_UNSAFE_CUSTOM_URLS: '0'
         run: |
           set -euo pipefail
           git checkout --quiet --detach "$HEAD_SHA"
           test "$(git rev-parse HEAD)" = "$HEAD_SHA"
           case "$PROFILE" in
             next|next-demo)
-              corepack pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+              pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
               if [ "$PROFILE" = next ]; then cp nais/envs/.env.dev .env.production; fi
-              corepack pnpm exec next typegen
-              corepack pnpm exec tsc --noEmit
+              pnpm exec next typegen
+              pnpm exec tsc --noEmit
               if [ "$PROFILE" = next-demo ]; then
                 bash ../workflow/.github/scripts/dependency-validation/lint-demo.sh
               else
-                corepack pnpm run lint
-                corepack pnpm exec vitest run
+                pnpm run lint
+                pnpm exec vitest run
               fi
-              corepack pnpm run build
+              pnpm run build
               ;;
             pnpm)
-              corepack pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+              pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
               bash -euo pipefail -c "$COMMAND"
               ;;
             gradle) (cd "$GRADLE_DIRECTORY" && ./gradlew build --no-daemon) ;;
@@ -209,13 +211,62 @@ jobs:
         working-directory: project
         run: bash ../workflow/.github/scripts/dependency-validation/smoke-demo.sh
 
-  scan:
+  codeql-probe:
     needs: select
-    if: needs.select.outputs.native == 'absent'
+    if: needs.select.outputs.native == 'absent' && contains(needs.select.outputs.languages, 'java-kotlin')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      tools: ${{ steps.tools.outputs.tools }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: actions/codeql-kotlin-build
+          path: workflow
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.select.outputs.head }}
+          fetch-depth: 0
+          path: project
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+      - name: Check linked CodeQL support for the PR Kotlin version
+        id: build
+        uses: ./workflow/actions/codeql-kotlin-build
+        with:
+          languages: java-kotlin
+          command: ./gradlew testClasses --no-build-cache --no-daemon
+          working-directory: project/${{ inputs.gradle-directory || '.' }}
+          github-token: ${{ github.token }}
+      - name: Select a CodeQL bundle for both revisions
+        id: tools
+        env:
+          TOO_NEW: ${{ steps.build.outputs.kotlin-too-new }}
+        run: |
+          set -euo pipefail
+          if [ "$TOO_NEW" = true ]; then
+            echo "tools=nightly" >> "$GITHUB_OUTPUT"
+          else
+            echo "tools=linked" >> "$GITHUB_OUTPUT"
+          fi
+
+  scan:
+    needs: [select, codeql-probe]
+    if: always() && needs.select.outputs.native == 'absent' && (needs.codeql-probe.result == 'success' || !contains(needs.select.outputs.languages, 'java-kotlin'))
     runs-on: ubuntu-latest
     timeout-minutes: 50
     permissions:
       contents: read
+      packages: read
     strategy:
       fail-fast: false
       matrix:
@@ -238,10 +289,14 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.language == 'java-kotlin' && 'manual' || 'none' }}
+          tools: ${{ matrix.language == 'java-kotlin' && needs.codeql-probe.outputs.tools || 'linked' }}
           config: '{"name":"Dependency update validation"}'
           dependency-caching: false
       - if: matrix.language == 'java-kotlin'
         working-directory: ${{ inputs.gradle-directory || '.' }}
+        env:
+          ORG_GRADLE_PROJECT_githubUser: x-access-token
+          ORG_GRADLE_PROJECT_githubPassword: ${{ github.token }}
         run: ./gradlew testClasses --no-build-cache --no-daemon
       - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
@@ -274,7 +329,7 @@ jobs:
           overwrite: true
 
   verdict:
-    needs: [select, build, scan]
+    needs: [select, build, codeql-probe, scan]
     if: always() && needs.select.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15

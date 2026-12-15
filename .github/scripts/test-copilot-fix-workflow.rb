@@ -196,6 +196,20 @@ class LockfileWorkflowTest < Minitest::Test
     assert_match(/\.pnpmfile\.cjs/, guard_step("paths", success: false).fetch("reason"))
   end
 
+  def test_guard_uses_baseline_node_and_pnpm_versions_before_resolution
+    guard = JOBS.fetch("package_guard")
+    toolchain = guard.fetch("steps").find { |step| step["id"] == "toolchain" }
+    assert_includes toolchain.fetch("run"), "node-version.js"
+    assert_includes toolchain.fetch("run"), "copilot-fix-baseline"
+    assert_includes toolchain.fetch("run"), "devEngines.packageManager"
+    assert_includes guard.fetch("outputs").fetch("reason"), "steps.toolchain.outputs.reason"
+    pnpm_setup = guard.fetch("steps").find { |step| step.fetch("uses", "").start_with?("pnpm/action-setup@") }
+    assert_equal false, pnpm_setup.fetch("with").fetch("run_install")
+    assert_equal "pr/package.json", pnpm_setup.fetch("with").fetch("package_json_file")
+    node_setup = guard.fetch("steps").find { |step| step.fetch("uses", "").include?("actions/setup-node@") }
+    assert_equal "${{ steps.toolchain.outputs.version }}", node_setup.fetch("with").fetch("node-version")
+  end
+
   def test_guard_rejects_an_existing_pr_configuration_change_before_resolution
     prepare_guard_fixture { write(".npmrc", "fund=false\n") }
     assert_equal "npm", guard_step("check").fetch("tool")
@@ -309,6 +323,45 @@ class LockfileWorkflowTest < Minitest::Test
       assert_equal @env.fetch("PUSHED_SHA"), tip
       @env[key] = expected
     end
+  end
+end
+
+class CodeQLKotlinFallbackWorkflowTest < Minitest::Test
+  ROOT = File.expand_path("..", __dir__)
+
+  def workflow(name)
+    YAML.safe_load(File.read(File.join(ROOT, "workflows", name))).fetch("jobs")
+  end
+
+  def test_jar_workflows_retry_only_with_nightly_after_linked_bundle_rejects_kotlin
+    %w[jar-app.yaml boot-jar-app.yaml].each do |name|
+      jobs = workflow(name)
+      analyze = jobs.fetch("analyze")
+      nightly = jobs.fetch("analyze-nightly")
+      gate = jobs.fetch("merge-gate")
+      assert_includes analyze.fetch("outputs").fetch("kotlin-too-new"), "steps.codeql-build.outputs.kotlin-too-new"
+      assert_includes nightly.fetch("if"), "needs.analyze.outputs.kotlin-too-new == 'true'"
+      assert_equal "nightly", nightly.fetch("steps").find { |step| step["id"] == "codeql-build" }.fetch("with").fetch("tools")
+      assert_includes gate.fetch("needs"), "analyze-nightly"
+      assert_includes gate.fetch("steps").first.fetch("run"), "needs.analyze-nightly.result"
+    end
+  end
+
+  def test_dependency_validation_probes_head_then_scans_both_revisions_with_one_bundle
+    jobs = workflow("dependency-validation.yaml")
+    probe = jobs.fetch("codeql-probe")
+    scan = jobs.fetch("scan")
+    assert_includes probe.fetch("if"), "contains(needs.select.outputs.languages, 'java-kotlin')"
+    assert_equal "${{ needs.select.outputs.head }}", probe.fetch("steps")[1].fetch("with").fetch("ref")
+    assert_includes scan.fetch("needs"), "codeql-probe"
+    assert_includes scan.fetch("steps").find { |step| step["uses"].to_s.include?("codeql-action/init@") }.fetch("with").fetch("tools"), "needs.codeql-probe.outputs.tools"
+    assert_equal "read", probe.fetch("permissions").fetch("packages")
+    probe_build = probe.fetch("steps").find { |step| step["id"] == "build" }
+    assert_equal "${{ github.token }}", probe_build.fetch("with").fetch("github-token")
+    assert_equal "read", scan.fetch("permissions").fetch("packages")
+    scan_build = scan.fetch("steps").find { |step| step.fetch("run", "").include?("./gradlew testClasses") }
+    assert_equal "x-access-token", scan_build.fetch("env").fetch("ORG_GRADLE_PROJECT_githubUser")
+    assert_equal "${{ github.token }}", scan_build.fetch("env").fetch("ORG_GRADLE_PROJECT_githubPassword")
   end
 end
 

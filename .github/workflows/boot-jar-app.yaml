@@ -15,6 +15,44 @@ jobs:
     permissions:
       actions: read
       contents: read
+      packages: read
+      security-events: write
+    outputs:
+      kotlin-too-new: ${{ steps.codeql-build.outputs.kotlin-too-new }}
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ["kotlin"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: "temurin"
+          java-version: ${{inputs.java-version}}
+      - name: Build bootJar artifacts with CodeQL
+        id: codeql-build
+        uses: navikt/teamesyfo-github-actions-workflows/actions/codeql-kotlin-build@main
+        with:
+          command: ./gradlew bootJar -x test
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          languages: ${{ matrix.language }}
+      - if: steps.codeql-build.outputs.kotlin-too-new != 'true'
+        name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: "/language:${{matrix.language}}"
+
+  analyze-nightly:
+    name: Analyze (CodeQL nightly)
+    needs: analyze
+    if: needs.analyze.outputs.kotlin-too-new == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      packages: read
       security-events: write
     strategy:
       fail-fast: false
@@ -28,17 +66,16 @@ jobs:
         with:
           distribution: "temurin"
           java-version: ${{inputs.java-version}}
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      - name: Build bootJar artifacts with CodeQL nightly
+        id: codeql-build
+        uses: navikt/teamesyfo-github-actions-workflows/actions/codeql-kotlin-build@main
         with:
+          tools: nightly
+          command: ./gradlew bootJar -x test
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           languages: ${{ matrix.language }}
-      - name: Build bootJar artifacts
-        run: |
-          ./gradlew bootJar -x test
-        env:
-          ORG_GRADLE_PROJECT_githubUser: x-access-token
-          ORG_GRADLE_PROJECT_githubPassword: ${{ secrets.GITHUB_TOKEN }}
-      - name: Perform CodeQL Analysis
+      - if: steps.codeql-build.outputs.kotlin-too-new != 'true'
+        name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: "/language:${{matrix.language}}"
@@ -75,7 +112,7 @@ jobs:
 
   merge-gate:
     name: Merge gate
-    needs: [analyze, test, build]
+    needs: [analyze, analyze-nightly, test, build]
     runs-on: ubuntu-latest
     permissions: {}
     if: always()
@@ -91,6 +128,9 @@ jobs:
             "test=${{ needs.test.result }}"
             "build=${{ needs.build.result }}"
           )
+          if [[ "${{ needs.analyze.outputs.kotlin-too-new }}" == "true" ]]; then
+            results+=("analyze-nightly=${{ needs.analyze-nightly.result }}")
+          fi
           printf '%s\n' "${results[@]}"
 
           for r in "${results[@]}"; do

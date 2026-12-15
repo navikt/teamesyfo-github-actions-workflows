@@ -47,6 +47,8 @@ På `main` sender `build` avhengighetsgrafen for `runtimeClasspath` til GitHub. 
 
 `merge-gate` samler status fra `analyze`, `test` og `build` for branch protection. `deploy-dev` kjører for pull requests som ikke er draft og ikke kommer fra Dependabot, mens `deploy-prod` kjører på `main`.
 
+Hvis den lenkede CodeQL-versjonen avviser Kotlin-versjonen som for ny, kjører `analyze` på nytt med CodeQL nightly. Merge-gaten krever at den nye analysen består. Andre byggefeil utløser ikke fallback.
+
 ## Eksempel
 
 ```yaml

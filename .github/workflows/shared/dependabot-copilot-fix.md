@@ -72,15 +72,29 @@ pre-agent-steps:
       artifact-ids: ${{ needs.pre_activation.outputs.tools_artifact }}
       merge-multiple: true
       path: ${{ runner.temp }}/copilot-fix-tools
+  - name: Velg Node.js-versjon fra det betrodde repoet
+    id: node_version
+    if: steps.install_tools.outcome == 'success'
+    run: node "$RUNNER_TEMP/copilot-fix-tools/node-version.js" "$GITHUB_WORKSPACE" >> "$GITHUB_OUTPUT"
+  - name: Installer pnpm fra det betrodde package.json
+    if: steps.install_tools.outcome == 'success' && hashFiles('pnpm-lock.yaml') != ''
+    uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+    with:
+      package_json_file: package.json
+      run_install: false
+  - name: Sett opp Node.js for repoet
+    if: steps.install_tools.outcome == 'success'
+    uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+    with:
+      node-version: ${{ steps.node_version.outputs.version }}
+      package-manager-cache: false
   - name: Installer avhengigheter fra betrodd pakkeoppsett
     if: steps.install_tools.outcome == 'success'
     env:
       NPM_AUTH_TOKEN: ${{ github.token }}
       HEAD_SHA: ${{ needs.pre_activation.outputs.head_sha }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-      COREPACK_ENV_FILE: "0"
-      COREPACK_ENABLE_UNSAFE_CUSTOM_URLS: "0"
-      COREPACK_DEFAULT_TO_LATEST: "0"
+      NODE_VERSION: ${{ steps.node_version.outputs.version }}
     run: |
       set -euo pipefail
       skip() { echo "::warning::$1 Hopper over installasjonen før agenten."; exit 0; }
@@ -104,8 +118,19 @@ pre-agent-steps:
         git -c "http.https://github.com/.extraheader=Authorization: Basic $header" fetch --quiet --no-tags \
           --no-recurse-submodules --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$base" || skip "Kunne ikke hente felles stamfar."
       fi
+      tools=$RUNNER_TEMP/copilot-fix-tools
       git checkout --quiet --detach "$base" || skip "Kunne ikke bruke felles stamfar som arbeidskatalog."
       if [ -f pnpm-lock.yaml ]; then tool=pnpm; lock=pnpm-lock.yaml; else tool=npm; lock=package-lock.json; fi
+      if ! base_node=$(node "$tools/node-version.js" "$PWD" | sed -n 's/^version=//p'); then
+        skip "Kunne ikke lese Node.js-versjonen fra felles stamfar."
+      fi
+      [ -n "$base_node" ] && [ "$base_node" = "$NODE_VERSION" ] \
+        || skip "Node.js-versjonen har endret seg siden Dependabot opprettet PR-en."
+      if [ "$tool" = pnpm ]; then
+        default_manager=$(git show "$GITHUB_SHA:package.json" | jq -c '[.packageManager, .devEngines.packageManager]')
+        base_manager=$(jq -c '[.packageManager, .devEngines.packageManager]' package.json)
+        [ "$default_manager" = "$base_manager" ] || skip "pnpm-versjonen har endret seg siden Dependabot opprettet PR-en."
+      fi
       for path in package.json "$lock"; do
         mode=$(git ls-tree HEAD -- "$path" | cut -d' ' -f1)
         [[ "$mode" =~ ^100(644|755)$ && "$(git ls-tree "$HEAD_SHA" -- "$path" | cut -d' ' -f1)" = "$mode" ]] \
@@ -113,7 +138,6 @@ pre-agent-steps:
       done
       [ ! -e node_modules ] && [ ! -L node_modules ] || skip "Arbeidskatalogen har allerede node_modules."
       tmp=$(mktemp -d "$RUNNER_TEMP/dependency-install.XXXXXX")
-      tools=$RUNNER_TEMP/copilot-fix-tools
       # Kildekode og Nais-manifestene endrer ikke installasjonen. Hvert endret
       # package.json, også i en workspace, kan bare oppdatere eller fjerne
       # avhengigheter. Ethvert annet avvik fra den betrodde commiten krever
@@ -138,7 +162,7 @@ pre-agent-steps:
         || skip "Lockfila avviker fra det betrodde pakkeoppsettet."
       if [ "$tool" = pnpm ]; then
         ruby "$tools/check-pnpm-config.rb" || skip "pnpm-oppsettet støttes ikke."
-        corepack pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile || skip "pnpm-installasjonen feilet."
+        pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile || skip "pnpm-installasjonen feilet."
       else
         npm ci --ignore-scripts --no-audit --no-fund || skip "npm-installasjonen feilet."
       fi
@@ -433,7 +457,7 @@ jobs:
       contents: read
       packages: read
     outputs:
-      reason: ${{ steps.apply.outputs.reason || steps.pin.outputs.reason || steps.paths.outputs.reason || steps.check.outputs.reason || steps.inputs.outputs.reason || steps.prepare.outputs.reason }}
+      reason: ${{ steps.apply.outputs.reason || steps.pin.outputs.reason || steps.paths.outputs.reason || steps.check.outputs.reason || steps.inputs.outputs.reason || steps.toolchain.outputs.reason || steps.prepare.outputs.reason }}
       tree: ${{ steps.apply.outputs.tree }}
       lockfile: ${{ steps.check.outputs.lockfile }}
       lock_blob: ${{ steps.prepare.outputs.lock_blob }}
@@ -591,11 +615,37 @@ jobs:
             exit 1
           }
           echo "validated_blob=$(git rev-parse "$VALIDATED_SHA:$LOCKFILE")" >> "$GITHUB_OUTPUT"
+      - name: Velg Node-versjon og kontroller pnpm-pinnen
+        id: toolchain
+        if: steps.apply.outputs.tree != ''
+        env:
+          TOOL: ${{ steps.check.outputs.tool }}
+        run: |
+          set -euo pipefail
+          baseline="$RUNNER_TEMP/copilot-fix-baseline"
+          if ! node "$RUNNER_TEMP/copilot-fix-tools/node-version.js" "$baseline" >> "$GITHUB_OUTPUT"; then
+            echo "reason=Kunne ikke lese Node.js-versjonen fra betrodd baseline" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          if [ "$TOOL" = pnpm ]; then
+            current_manager=$(jq -c '[.packageManager, .devEngines.packageManager]' pr/package.json)
+            base_manager=$(jq -c '[.packageManager, .devEngines.packageManager]' "$baseline/package.json")
+            [ "$current_manager" = "$base_manager" ] || {
+              echo "reason=pnpm-versjonen har endret seg siden Dependabot opprettet PR-en" >> "$GITHUB_OUTPUT"
+              exit 1
+            }
+          fi
+      - name: Installer pnpm fra den betrodde baseline
+        if: steps.apply.outputs.tree != '' && steps.check.outputs.tool == 'pnpm'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: pr/package.json
+          run_install: false
       - name: Sett opp Node.js
         if: steps.apply.outputs.tree != ''
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 24
+          node-version: ${{ steps.toolchain.outputs.version }}
           package-manager-cache: false
       - name: Gjenskap og oppdater lockfila fra default-branchens pakkeoppsett
         id: prepare

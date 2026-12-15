@@ -15,26 +15,52 @@ jobs:
     permissions:
       actions: read
       contents: read
+      packages: read
       security-events: write
+    outputs:
+      kotlin-too-new: ${{ steps.codeql-build.outputs.kotlin-too-new }}
     strategy:
       fail-fast: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
-        with:
-          languages: kotlin
-          tools: linked
       - uses: navikt/teamesyfo-github-actions-workflows/actions/gradle-cached@main
         with:
           java-version: ${{inputs.java-version}}
-      - name: Build shadowJar
-        shell: bash
-        run: ./gradlew clean shadowJar -x test --no-daemon --no-build-cache
-        env:
-          JAVA_OPTS: "-Xmx2g -XX:MaxMetaspaceSize=1g"
-          ORG_GRADLE_PROJECT_githubUser: x-access-token
-          ORG_GRADLE_PROJECT_githubPassword: ${{ secrets.GITHUB_TOKEN }}
-      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      - name: Build shadowJar with CodeQL
+        id: codeql-build
+        uses: navikt/teamesyfo-github-actions-workflows/actions/codeql-kotlin-build@main
+        with:
+          command: ./gradlew clean shadowJar -x test --no-daemon --no-build-cache
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - if: steps.codeql-build.outputs.kotlin-too-new != 'true'
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: "/language:kotlin"
+
+  analyze-nightly:
+    name: Analyze (CodeQL nightly)
+    needs: analyze
+    if: needs.analyze.outputs.kotlin-too-new == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: navikt/teamesyfo-github-actions-workflows/actions/gradle-cached@main
+        with:
+          java-version: ${{inputs.java-version}}
+      - name: Build shadowJar with CodeQL nightly
+        id: codeql-build
+        uses: navikt/teamesyfo-github-actions-workflows/actions/codeql-kotlin-build@main
+        with:
+          tools: nightly
+          command: ./gradlew clean shadowJar -x test --no-daemon --no-build-cache
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - if: steps.codeql-build.outputs.kotlin-too-new != 'true'
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: "/language:kotlin"
 
@@ -70,7 +96,7 @@ jobs:
 
   merge-gate:
     name: Merge gate
-    needs: [analyze, test, build]
+    needs: [analyze, analyze-nightly, test, build]
     runs-on: ubuntu-latest
     permissions: {}
     if: always()
@@ -86,6 +112,9 @@ jobs:
             "test=${{ needs.test.result }}"
             "build=${{ needs.build.result }}"
           )
+          if [[ "${{ needs.analyze.outputs.kotlin-too-new }}" == "true" ]]; then
+            results+=("analyze-nightly=${{ needs.analyze-nightly.result }}")
+          fi
           printf '%s\n' "${results[@]}"
 
           for r in "${results[@]}"; do

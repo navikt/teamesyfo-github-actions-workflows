@@ -7,6 +7,13 @@ script="$(cd "$(dirname "$0")" && pwd)/lockfile.sh"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 failures=0
+mkdir -p "$work/bin"
+cat > "$work/bin/pnpm" <<'SH'
+#!/usr/bin/env bash
+exec corepack pnpm "$@"
+SH
+chmod +x "$work/bin/pnpm"
+export PATH="$work/bin:$PATH"
 
 fail() {
   echo "::error::$1"

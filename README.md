@@ -22,6 +22,7 @@ Dette repoet samler reusable workflows og composite actions for Team eSyfo sine 
 | `actions/jar-to-docker`      | Bygger `shadowJar` og bygger Docker-image.                                                                    |
 | `actions/setup-pnpm`         | Setter opp Node.js, `pnpm` og installerer avhengigheter med cache.                                            |
 | `actions/gradle-cached`      | Setter opp Java og Gradle, validerer wrapper og bruker Gradle-cache.                                          |
+| `actions/codeql-kotlin-build` | Bygger Kotlin-kode med valgt CodeQL-bundle og kan velge nattversjonen når den stabile ikke støtter Kotlin-versjonen. |
 | `actions/gradle-constraint-check` | Motoren i `gradle-constraint-check.yaml`. Løser Gradle-classpath med og uten de sjekkede constraintene. Brukes gjennom workflowen, ikke direkte. |
 | `actions/gradle-constraint-check/report` | Oppdaterer issuet fra `gradle-constraint-check.yaml`. Brukes gjennom workflowen, ikke direkte. |
 | `actions/playwright-e2e`     | Installerer Playwright-browsere, kjører E2E-tester og laster opp rapport.                                     |
