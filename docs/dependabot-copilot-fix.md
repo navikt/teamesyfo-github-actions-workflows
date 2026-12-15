@@ -96,7 +96,7 @@ The repository keeps the trigger, the limits, the runtime, the network and the b
 name: Dependabot Copilot-fiks
 description: Retter kode og tester i Dependabot-PR-er som automerge v2 har overlatt til et menneske, og pusher rettelsen til PR-branchen.
 engine: copilot
-model: claude-opus-5.5
+model: gpt-6.3-astra
 
 on:
   schedule:
