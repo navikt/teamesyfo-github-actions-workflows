@@ -85,6 +85,31 @@ if GITHUB_OUTPUT=/dev/null "$script" npm package-lock.json > /dev/null 2>&1; the
   fail "lockfile.sh ran with another changed file"
 fi
 
+# A pnpm workspace: Dependabot updates the package.json of a package.
+mkdir -p "$work/workspace/packages/app"
+cd "$work/workspace"
+git init -q
+printf '{"name": "root", "private": true, "packageManager": "pnpm@11.3.0"}\n' > package.json
+printf "packages: ['packages/*']\n" > pnpm-workspace.yaml
+printf '{"name": "app", "private": true, "dependencies": {"is-number": "7.0.0"}}\n' > packages/app/package.json
+corepack pnpm install --lockfile-only --ignore-scripts > /dev/null
+git add -A
+git -c user.name=test -c user.email=test@example.com commit -qm workspace
+printf '{"name": "app", "private": true, "dependencies": {"is-number": "6.0.0"}}\n' > packages/app/package.json
+if GITHUB_OUTPUT=/dev/null "$script" pnpm pnpm-lock.yaml > /dev/null 2>&1; then
+  fail "pnpm workspace: lockfile.sh ran with an unlisted manifest change"
+fi
+out="$work/workspace.out"
+if ! GITHUB_OUTPUT="$out" "$script" pnpm pnpm-lock.yaml packages/app/package.json; then
+  fail "pnpm workspace: lockfile.sh failed on a listed package manifest"
+else
+  grep -qx 'changed=true' "$out" || fail "pnpm workspace: expected changed=true"
+  grep -q '6.0.0' pnpm-lock.yaml || fail "pnpm workspace: the new version is missing from pnpm-lock.yaml"
+fi
+if GITHUB_OUTPUT=/dev/null "$script" pnpm pnpm-lock.yaml pnpm-workspace.yaml > /dev/null 2>&1; then
+  fail "pnpm workspace: lockfile.sh accepted a file that is not a package.json"
+fi
+
 # These are settings that make regenerating a lockfile without the project's
 # normal configuration unsafe or inaccurate, including pnpm 10's manifest key.
 for setup in pnpmfile workspace manifest npmrc manager dev-manager; do

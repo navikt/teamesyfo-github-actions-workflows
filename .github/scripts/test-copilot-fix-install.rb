@@ -66,17 +66,48 @@ class AgentInstallTest < Minitest::Test
     assert_equal "steps.install_tools.outcome == 'success'", INSTALL_STEP.fetch("if")
 
     @env["HEAD_SHA"] = @env.fetch("GITHUB_SHA")
+    stage_tools
+    record_npm
+    refute_includes command("bash", "-c", INSTALL), "::warning::"
+    assert_equal "ci --ignore-scripts --no-audit --no-fund\n", File.read(File.join(@root, "calls"))
+  end
+
+  # Dependabot updates the package.json of a package in an npm workspace.
+  def test_reproduces_the_lockfile_for_a_workspace_manifest
+    manifest = File.join(@repo, "packages/app/package.json")
+    FileUtils.mkdir_p(File.dirname(manifest))
+    File.write(manifest, '{"name":"app","dependencies":{"left-pad":"1.2.0"}}')
+    git("add", ".")
+    git("commit", "-qm", "Workspace package")
+    @env["GITHUB_SHA"] = git("rev-parse", "HEAD")
+    git("switch", "-qC", @env.fetch("HEAD_REF"))
+    File.write(manifest, '{"name":"app","dependencies":{"left-pad":"1.3.0"}}')
+    File.write(File.join(@repo, "packages/app/index.js"), "module.exports = 1\n")
+    git("add", ".")
+    git("commit", "-qm", "Bump left-pad")
+    @env["HEAD_SHA"] = git("rev-parse", "HEAD")
+    git("switch", "-q", "main")
+    stage_tools
+    record_npm
+    refute_includes command("bash", "-c", INSTALL), "::warning::"
+    calls = File.read(File.join(@root, "calls")).lines(chomp: true)
+    assert_equal ["install --package-lock=true --package-lock-only --ignore-scripts --no-audit --no-fund",
+                  "ci --ignore-scripts --no-audit --no-fund"], calls
+    assert_includes File.read(manifest), "1.2.0"
+  end
+
+  def stage_tools
     source = File.expand_path("../../actions/dependabot-automerge/copilot-fix", __dir__)
     staged = File.join(@root, "copilot-fix-tools")
     FileUtils.mkdir_p(staged)
-    %w[package-json.js lockfile.sh check-pnpm-config.rb].each { |file| FileUtils.cp(File.join(source, file), staged) }
-    npm = File.join(@root, "bin", "npm")
-    File.write(npm, <<~'SH')
+    %w[manifests.js package-json.js lockfile.sh check-pnpm-config.rb].each { |file| FileUtils.cp(File.join(source, file), staged) }
+  end
+
+  def record_npm
+    File.write(File.join(@root, "bin", "npm"), <<~'SH')
       #!/bin/sh
-      printf '%s' "$*" > "$RUNNER_TEMP/calls"
+      printf '%s\n' "$*" >> "$RUNNER_TEMP/calls"
     SH
-    refute_includes command("bash", "-c", INSTALL), "::warning::"
-    assert_equal "ci --ignore-scripts --no-audit --no-fund", File.read(File.join(@root, "calls"))
   end
 
   def test_skips_registry_install_on_pr_configuration_change

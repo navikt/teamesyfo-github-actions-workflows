@@ -32,7 +32,7 @@ jobs:
           node-version: 24
 
       - name: Test dependabot-automerge
-        run: node --test actions/dependabot-automerge/automerge.test.js actions/dependabot-automerge/copilot-fix/package-json.test.js
+        run: node --test actions/dependabot-automerge/automerge.test.js actions/dependabot-automerge/copilot-fix/package-json.test.js actions/dependabot-automerge/copilot-fix/manifests.test.js
 
       - name: Test dependency validation reporting
         run: node --test actions/dependency-validation-report/report.test.js .github/scripts/test-night-handoff.cjs .github/scripts/test-reset-conflicts.cjs
