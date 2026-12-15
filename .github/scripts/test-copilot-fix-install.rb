@@ -110,6 +110,31 @@ class AgentInstallTest < Minitest::Test
     assert_includes File.read(manifest), "1.2.0"
   end
 
+  # The registry can resolve newer versions than Dependabot did. The log must show what differs.
+  def test_logs_the_difference_and_skips_when_the_prs_lockfile_cannot_be_reproduced
+    manifest = File.join(@repo, "packages/app/package.json")
+    FileUtils.mkdir_p(File.dirname(manifest))
+    File.write(manifest, '{"name":"app","dependencies":{"left-pad":"1.2.0"}}')
+    git("add", ".")
+    git("commit", "-qm", "Workspace package")
+    @env["GITHUB_SHA"] = git("rev-parse", "HEAD")
+    git("switch", "-qC", @env.fetch("HEAD_REF"))
+    File.write(manifest, '{"name":"app","dependencies":{"left-pad":"1.3.0"}}')
+    File.write(File.join(@repo, "package-lock.json"), '{"lockfileVersion":3,"fromPr":true}')
+    git("commit", "-qam", "Bump left-pad")
+    @env["HEAD_SHA"] = git("rev-parse", "HEAD")
+    git("switch", "-q", "main")
+    stage_tools
+    record_npm
+    output = command("bash", "-c", INSTALL)
+    assert_includes output, '-{"lockfileVersion":3,"fromPr":true}'
+    assert_includes output, '+{"lockfileVersion":3}'
+    assert_includes output, "Lockfila avviker fra det betrodde pakkeoppsettet"
+    assert_equal ["install --package-lock=true --package-lock-only --ignore-scripts --no-audit --no-fund"],
+                 File.read(File.join(@root, "calls")).lines(chomp: true)
+    assert_equal '{"lockfileVersion":3}', File.read(File.join(@repo, "package-lock.json"))
+  end
+
   def stage_tools
     source = File.expand_path("../../actions/dependabot-automerge/copilot-fix", __dir__)
     staged = File.join(@root, "copilot-fix-tools")
