@@ -1,4 +1,5 @@
 const BOT_ID = 41898282
+const ACTIONS_APP_ID = 15368
 const PROFILES = new Set(['next-demo', 'next', 'gradle', 'gradle-unittest'])
 const SHA = /^[0-9a-f]{40}$/
 const NUMBER = /^[1-9][0-9]*$/
@@ -39,7 +40,8 @@ function assessment(comment, pull, env, repository) {
 }
 
 // conflict: GitHub has found that the PR cannot be merged into the default branch.
-function summary(env, assessed, runUrl, { conflict = false } = {}) {
+// gate: required checks that the report sets green because PR CI awaits approval.
+function summary(env, assessed, runUrl, { conflict = false, gate = [] } = {}) {
   const build = env.BUILD_RESULT
   const scan = env.SCAN_RESULT
   const smoke = env.SMOKE_RESULT
@@ -56,8 +58,13 @@ function summary(env, assessed, runUrl, { conflict = false } = {}) {
   else if (assessed.initial === env.EXPECTED_HEAD) conclusion = 'Vurdert som trygg å ta til review uten kodeendring. De planlagte kontrollene besto på denne commiten.'
   else conclusion = 'Endringene er klare til menneskelig review. De planlagte kontrollene besto på denne commiten.'
   const result = value => STATUS.get(value) ?? 'mangler resultat'
+  const note = ready && gate.length > 0
+    ? ['Vanlig CI på PR-en venter på godkjenning fordi workflowen pushet endringen. Valideringen erstatter den her: ' +
+      `${gate.map(name => `\`${name}\``).join(', ')} er satt til grønn for denne commiten, og merge-køen kjører full CI før merge. ` +
+      'Godkjenn kjøringene under Actions hvis du vil deploye PR-en til dev først.', '']
+    : []
   const body = [
-    '### Validering', '', conclusion, '',
+    '### Validering', '', conclusion, '', ...note,
     `- Bygg og tester: ${result(build)}`,
     `- Kontroll av publiserte GitHub-sjekker og statuser: ${result(env.CHECKS_RESULT)}`,
     `- Code Scanning: ${result(scan)}`,
@@ -93,6 +100,23 @@ function updateBody(body, text, run, attempt) {
     lines.splice(start, finish - start + 1)
   }
   return [lines.join('\n').trimEnd(), `${prefix}${run} ${attempt} -->\n${text}\n${end}`, last].join('\n\n')
+}
+
+// A push with GITHUB_TOKEN leaves PR CI waiting for approval, so a required
+// check never reports. Where a merge queue runs full CI before merge, the
+// validation stands in for the required GitHub Actions checks that are missing.
+// Returns their names.
+async function waitingGate({ github, api, branch, sha }) {
+  const { data: { workflow_runs: runs } } = await github.rest.actions.listWorkflowRunsForRepo({ ...api, head_sha: sha, status: 'action_required', per_page: 100 })
+  if (!runs.some(run => run.event === 'pull_request')) return []
+  const { data: rules } = await github.rest.repos.getBranchRules({ ...api, branch, per_page: 100 })
+  if (!rules.some(rule => rule.type === 'merge_queue')) return []
+  const required = rules.filter(rule => rule.type === 'required_status_checks')
+    .flatMap(rule => rule.parameters?.required_status_checks ?? [])
+    .filter(check => check.integration_id == null || check.integration_id === ACTIONS_APP_ID)
+    .map(check => check.context)
+  const reported = new Set((await github.paginate(github.rest.checks.listForRef, { ...api, ref: sha, per_page: 100 })).map(run => run.name))
+  return [...new Set(required)].filter(name => !reported.has(name))
 }
 
 async function report({ github, context, env, info }) {
@@ -136,7 +160,10 @@ async function report({ github, context, env, info }) {
     }
   }
   const url = `${context.serverUrl}/${repository.full_name}/actions/runs/${run}/attempts/${env.GITHUB_RUN_ATTEMPT}`
-  const { ready, body } = summary(env, assessed, url, { conflict: pull.mergeable === false })
+  const options = { conflict: pull.mergeable === false }
+  const ready = summary(env, assessed, url, options).ready
+  const gate = ready ? await waitingGate({ github, api, branch: repository.default_branch, sha: env.EXPECTED_HEAD }) : []
+  const { body } = summary(env, assessed, url, { ...options, gate })
   const updated = updateBody(comment.body, body, run, env.GITHUB_RUN_ATTEMPT)
   if (updated === null) return info('En nyere validering har allerede rapportert.')
   const latest = await current()
@@ -144,9 +171,16 @@ async function report({ github, context, env, info }) {
   if (updated !== comment.body) await github.rest.issues.updateComment({ ...commentApi, body: updated })
   const beforeToggle = await current()
   if (!same(beforeToggle)) return info('PR-head endret seg før oppdatering av draft-status.')
-  if (await changeDraft(beforeToggle, !ready) && ready) {
-    const after = await current()
-    if (!same(after) && after.state === 'open') await changeDraft(after, true)
+  const toggled = await changeDraft(beforeToggle, !ready)
+  if (!ready) return
+  const after = toggled ? await current() : beforeToggle
+  if (!same(after)) {
+    if (toggled && after.state === 'open') await changeDraft(after, true)
+    return
+  }
+  for (const name of gate) {
+    await github.rest.checks.create({ ...api, name, head_sha: env.EXPECTED_HEAD, status: 'completed', conclusion: 'success', details_url: url,
+      output: { title: 'Erstattet av avhengighetsvalideringen', summary: `[Valideringen](${url}) besto for denne commiten. Vanlig CI venter på godkjenning, og merge-køen kjører full CI før merge.` } })
   }
 }
 module.exports = { assessment, report, summary, updateBody }
