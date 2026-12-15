@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
 # Run in the clean directory created by install-pnpm.sh.
 set -euo pipefail
-xargs -r -n 32 corepack pnpm --config.ignore-scripts=true --config.ignore-pnpmfile=true store add < packages
+xargs -r -n 32 pnpm --config.ignore-scripts=true --config.ignore-pnpmfile=true store add < packages
 
-# pnpm 11 stores tarballs separately from the full registry metadata used
-# to enforce minimumReleaseAge. Seed that cache from GitHub's full response.
-cache="${pnpm_config_cache_dir:?}/v11/metadata-full/npm.pkg.github.com"
+version=$(pnpm --version)
+case "$version" in
+  10.* | 11.*) registry_cache=v11/metadata-full/npm.pkg.github.com ;;
+  12.*) registry_cache=v11/metadata-full/https%3A+npm.pkg.github.com ;;
+  *) echo "::error::Unsupported pnpm metadata cache version: $version"; exit 1 ;;
+esac
+
+# pnpm uses complete registry metadata to enforce minimumReleaseAge. Its
+# metadata cache is keyed differently in pnpm 12 than in pnpm 11.
+cache="${pnpm_config_cache_dir:?}/$registry_cache"
 while IFS= read -r spec; do
   name=${spec%@*}
   file="$cache/$name.jsonl"

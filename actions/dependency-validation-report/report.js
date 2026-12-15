@@ -1,6 +1,6 @@
 const BOT_ID = 41898282
 const ACTIONS_APP_ID = 15368
-const PROFILES = new Set(['next-demo', 'next', 'gradle', 'gradle-unittest'])
+const PROFILES = new Set(['next-demo', 'next', 'gradle', 'gradle-unittest', 'pnpm'])
 const SHA = /^[0-9a-f]{40}$/
 const NUMBER = /^[1-9][0-9]*$/
 const HANDOFF = /^<!-- dependency-validation ([0-9]+) ([0-9a-f]{40}) (ready|manual) -->$/

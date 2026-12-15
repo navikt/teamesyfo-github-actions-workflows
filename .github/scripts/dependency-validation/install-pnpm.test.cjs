@@ -7,8 +7,10 @@ const path = require('node:path')
 
 const script = path.join(__dirname, 'install-pnpm.sh')
 
-// Runs the script on a PR that updates a dependency and changes one more file.
-// The helper scripts are stubbed, so only the check of the PR's files decides.
+// Runs the script on a PR that updates a dependency in the root and in a
+// workspace package, and changes one more file. The pnpm configuration check
+// and the registry step are stubbed, so only the check of the PR's files
+// decides.
 function install(file, content) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'install-pnpm-'))
   const project = path.join(root, 'project')
@@ -20,13 +22,16 @@ function install(file, content) {
     fs.writeFileSync(path.join(project, name), text)
   }
   for (const dir of [tools, scripts, path.join(root, 'temp')]) fs.mkdirSync(dir, { recursive: true })
-  fs.writeFileSync(path.join(tools, 'package-json.js'), "require('fs').appendFileSync(process.env.GITHUB_OUTPUT, 'lockfile=pnpm-lock.yaml\\n')\n")
+  for (const file of ['manifests.js', 'package-json.js']) {
+    fs.copyFileSync(path.join(__dirname, '../../../actions/dependabot-automerge/copilot-fix', file), path.join(tools, file))
+  }
   fs.writeFileSync(path.join(tools, 'check-pnpm-config.rb'), '')
   fs.writeFileSync(path.join(scripts, 'registry-packages.rb'), '')
   const git = (...args) => execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', ...args], { cwd: project, encoding: 'utf8' }).trim()
   try {
     const manifest = (version) => JSON.stringify({ packageManager: 'pnpm@11.0.0', dependencies: { example: version } })
     write('package.json', manifest('1.0.0'))
+    write('packages/app/package.json', manifest('1.0.0'))
     write('pnpm-lock.yaml', "lockfileVersion: '9.0'\n")
     write('.npmrc', '')
     write('nais/app.yaml', 'replicas: 1\n')
@@ -35,6 +40,7 @@ function install(file, content) {
     git('commit', '-q', '-m', 'base')
     git('checkout', '-q', '-b', 'pr')
     write('package.json', manifest('2.0.0'))
+    write('packages/app/package.json', manifest('2.0.0'))
     write(file, content)
     git('add', '-A')
     git('commit', '-q', '-m', 'pr')
@@ -50,8 +56,8 @@ function install(file, content) {
   }
 }
 
-test('a fix in the Nais manifests does not stop the install', () => {
-  for (const file of ['nais/app.yaml', '.nais/app.yaml']) {
+test('a fix in the Nais manifests or in package sources does not stop the install', () => {
+  for (const file of ['nais/app.yaml', '.nais/app.yaml', 'packages/app/src/index.ts']) {
     const result = install(file, 'replicas: 2\n')
     assert.equal(result.status, 0, result.stdout + result.stderr)
   }

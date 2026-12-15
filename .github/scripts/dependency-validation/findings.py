@@ -38,14 +38,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=["summarize", "compare"])
     parser.add_argument("directory", type=Path)
-    parser.add_argument("profile", nargs="?")
+    parser.add_argument("languages", nargs="?", help="JSON list of the analysed languages")
     args = parser.parse_args()
     if args.operation == "summarize":
         print(json.dumps({"sha": os.environ["TARGET"], "findings": read_findings(args.directory)}))
         return
-    if args.profile not in {"next-demo", "next", "gradle", "gradle-unittest"}:
-        parser.error("unknown profile")
-    languages = ("actions", "javascript-typescript" if args.profile.startswith("next") else "java-kotlin")
+    try:
+        languages = json.loads(args.languages or "")
+    except json.JSONDecodeError:
+        parser.error("languages must be a JSON list")
+    if (not isinstance(languages, list) or "actions" not in languages
+            or not set(languages) <= {"actions", "javascript-typescript", "java-kotlin"}):
+        parser.error("unknown languages")
     count = 0
     for language in languages:
         def load(revision):

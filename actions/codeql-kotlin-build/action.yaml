@@ -1,0 +1,47 @@
+name: CodeQL Kotlin build
+description: Build Kotlin code with a selected CodeQL bundle and identify only unsupported Kotlin versions.
+
+inputs:
+  tools:
+    description: CodeQL tool bundle to use.
+    required: false
+    default: linked
+  languages:
+    description: CodeQL languages to initialize.
+    required: false
+    default: kotlin
+  command:
+    description: Gradle build command used for CodeQL extraction.
+    required: true
+  working-directory:
+    description: Directory in which to run the build command.
+    required: false
+    default: .
+  github-token:
+    description: Optional token used by Gradle to read private GitHub Packages.
+    required: false
+    default: ''
+
+outputs:
+  kotlin-too-new:
+    description: Whether the linked CodeQL bundle rejected the Kotlin version.
+    value: ${{ steps.build.outputs.kotlin-too-new }}
+
+runs:
+  using: composite
+  steps:
+    - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      with:
+        languages: ${{ inputs.languages }}
+        build-mode: manual
+        tools: ${{ inputs.tools }}
+    - name: Build Kotlin code
+      id: build
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        COMMAND: ${{ inputs.command }}
+        CODEQL_TOOLS: ${{ inputs.tools }}
+        BUILD_GITHUB_TOKEN: ${{ inputs.github-token }}
+        JAVA_OPTS: "-Xmx2g -XX:MaxMetaspaceSize=1g"
+      run: bash "$GITHUB_ACTION_PATH/run-build.sh"

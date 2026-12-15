@@ -92,7 +92,7 @@ class LockfileWorkflowTest < Minitest::Test
   def test_preparation_precedes_every_push
     guard = JOBS.fetch("package_guard")
     assert_equal({ "contents" => "read", "packages" => "read" }, guard.fetch("permissions"))
-    %w[check inputs prepare].each { |id| assert_includes guard.fetch("outputs").fetch("reason"), "steps.#{id}.outputs.reason" }
+    %w[paths check inputs prepare].each { |id| assert_includes guard.fetch("outputs").fetch("reason"), "steps.#{id}.outputs.reason" }
     assert_includes JOBS.fetch("head_guard").fetch("needs"), "package_guard"
     assert_includes JOBS.fetch("safe_outputs").fetch("if"), "needs.head_guard.result == 'success'"
     push = JOBS.fetch("lockfile_push")
@@ -140,6 +140,7 @@ class LockfileWorkflowTest < Minitest::Test
     out, status = run_step(APPLY)
     assert status.success?, out
     assert_equal "tree=#{expected}", File.read(@env.fetch("GITHUB_OUTPUT")).strip
+    assert_equal "README.md\0package.json\0", File.read(File.join(@tmp, "copilot-fix-agent-paths"))
     refute File.exist?(File.join(@repo, "README.md"))
     assert_equal @default_sha, git("rev-parse", "HEAD")
     assert_empty git("status", "--porcelain")
@@ -154,17 +155,23 @@ class LockfileWorkflowTest < Minitest::Test
 
   # The fixture has no external dependencies. npm creates the baseline with
   # the same offline resolver that will later check its byte-for-byte result.
-  def prepare_guard_fixture
+  def prepare_guard_fixture(workspace: false)
     tools_root = File.expand_path("../..", __dir__)
     File.symlink(File.join(tools_root, "actions/dependabot-automerge/copilot-fix"), File.join(@tmp, "copilot-fix-tools"))
     @env.merge!("GITHUB_WORKSPACE" => @tmp, "npm_config_offline" => "true",
                 "npm_config_cache" => File.join(@tmp, "npm-cache"), "npm_config_userconfig" => "/dev/null")
     git("checkout", "--quiet", "--detach", @default_sha)
     manifest = { "name" => "fixture", "version" => "1.0.0", "private" => true }
+    if workspace
+      manifest["workspaces"] = ["packages/*"]
+      FileUtils.mkdir_p(File.join(@repo, "packages/app"))
+      write("packages/app/package.json", JSON.generate({ "name" => "app", "version" => "1.0.0" }) + "\n")
+    end
     write("package.json", JSON.generate(manifest) + "\n")
     out, status = Open3.capture2e(@env, "npm", "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund", chdir: @repo)
     assert status.success?, out
-    git("commit", "-qam", "Offline npm baseline")
+    git("add", ".")
+    git("commit", "-qm", "Offline npm baseline")
     @default_sha = git("rev-parse", "HEAD")
     yield if block_given?
     git("add", ".")
@@ -179,6 +186,28 @@ class LockfileWorkflowTest < Minitest::Test
     out, status = run_step(GUARD_STEPS.fetch(id))
     assert_equal success, status.success?, out
     File.readlines(@env.fetch("GITHUB_OUTPUT"), chomp: true).map { |line| line.split("=", 2) }.to_h
+  end
+
+  def test_guard_rejects_agent_files_that_validation_would_reject
+    File.symlink(File.expand_path("../../actions/dependabot-automerge/copilot-fix", __dir__), File.join(@tmp, "copilot-fix-tools"))
+    File.write(File.join(@tmp, "copilot-fix-agent-paths"), "src/app.ts\0nais/envs/.env.dev\0")
+    assert_empty guard_step("paths")
+    File.write(File.join(@tmp, "copilot-fix-agent-paths"), "src/app.ts\0.pnpmfile.cjs\0")
+    assert_match(/\.pnpmfile\.cjs/, guard_step("paths", success: false).fetch("reason"))
+  end
+
+  def test_guard_uses_baseline_node_and_pnpm_versions_before_resolution
+    guard = JOBS.fetch("package_guard")
+    toolchain = guard.fetch("steps").find { |step| step["id"] == "toolchain" }
+    assert_includes toolchain.fetch("run"), "node-version.js"
+    assert_includes toolchain.fetch("run"), "copilot-fix-baseline"
+    assert_includes toolchain.fetch("run"), "devEngines.packageManager"
+    assert_includes guard.fetch("outputs").fetch("reason"), "steps.toolchain.outputs.reason"
+    pnpm_setup = guard.fetch("steps").find { |step| step.fetch("uses", "").start_with?("pnpm/action-setup@") }
+    assert_equal false, pnpm_setup.fetch("with").fetch("run_install")
+    assert_equal "pr/package.json", pnpm_setup.fetch("with").fetch("package_json_file")
+    node_setup = guard.fetch("steps").find { |step| step.fetch("uses", "").include?("actions/setup-node@") }
+    assert_equal "${{ steps.toolchain.outputs.version }}", node_setup.fetch("with").fetch("node-version")
   end
 
   def test_guard_rejects_an_existing_pr_configuration_change_before_resolution
@@ -219,6 +248,18 @@ class LockfileWorkflowTest < Minitest::Test
     assert_equal "false", outputs.fetch("changed")
     refute outputs.key?("lock_blob")
     assert_equal @env.fetch("VALIDATED_BLOB"), git("hash-object", "--no-filters", File.join(@tmp, "copilot-fix-baseline", "package-lock.json"))
+  end
+
+  # Dependabot changed the package.json of a package in the workspace.
+  def test_a_workspace_manifest_update_is_reproduced_from_the_trusted_ancestor
+    prepare_guard_fixture(workspace: true) { File.open(File.join(@repo, "packages/app/package.json"), "a") { |file| file.puts } }
+    @env["TOOL"] = guard_step("check").fetch("tool")
+    @env["VALIDATED_BLOB"] = guard_step("inputs").fetch("validated_blob")
+    assert_equal "packages/app/package.json\n", File.read(File.join(@tmp, "copilot-fix-manifests"))
+    outputs = guard_step("prepare")
+    refute outputs.key?("lock_blob")
+    baseline = File.join(@tmp, "copilot-fix-baseline")
+    assert_equal "packages/app/package.json", git("-C", baseline, "show", "--name-only", "--format=", "HEAD")
   end
 
   def test_offline_resolver_failure_has_a_reason_for_the_pr_report
@@ -282,6 +323,45 @@ class LockfileWorkflowTest < Minitest::Test
       assert_equal @env.fetch("PUSHED_SHA"), tip
       @env[key] = expected
     end
+  end
+end
+
+class CodeQLKotlinFallbackWorkflowTest < Minitest::Test
+  ROOT = File.expand_path("..", __dir__)
+
+  def workflow(name)
+    YAML.safe_load(File.read(File.join(ROOT, "workflows", name))).fetch("jobs")
+  end
+
+  def test_jar_workflows_retry_only_with_nightly_after_linked_bundle_rejects_kotlin
+    %w[jar-app.yaml boot-jar-app.yaml].each do |name|
+      jobs = workflow(name)
+      analyze = jobs.fetch("analyze")
+      nightly = jobs.fetch("analyze-nightly")
+      gate = jobs.fetch("merge-gate")
+      assert_includes analyze.fetch("outputs").fetch("kotlin-too-new"), "steps.codeql-build.outputs.kotlin-too-new"
+      assert_includes nightly.fetch("if"), "needs.analyze.outputs.kotlin-too-new == 'true'"
+      assert_equal "nightly", nightly.fetch("steps").find { |step| step["id"] == "codeql-build" }.fetch("with").fetch("tools")
+      assert_includes gate.fetch("needs"), "analyze-nightly"
+      assert_includes gate.fetch("steps").first.fetch("run"), "needs.analyze-nightly.result"
+    end
+  end
+
+  def test_dependency_validation_probes_head_then_scans_both_revisions_with_one_bundle
+    jobs = workflow("dependency-validation.yaml")
+    probe = jobs.fetch("codeql-probe")
+    scan = jobs.fetch("scan")
+    assert_includes probe.fetch("if"), "contains(needs.select.outputs.languages, 'java-kotlin')"
+    assert_equal "${{ needs.select.outputs.head }}", probe.fetch("steps")[1].fetch("with").fetch("ref")
+    assert_includes scan.fetch("needs"), "codeql-probe"
+    assert_includes scan.fetch("steps").find { |step| step["uses"].to_s.include?("codeql-action/init@") }.fetch("with").fetch("tools"), "needs.codeql-probe.outputs.tools"
+    assert_equal "read", probe.fetch("permissions").fetch("packages")
+    probe_build = probe.fetch("steps").find { |step| step["id"] == "build" }
+    assert_equal "${{ github.token }}", probe_build.fetch("with").fetch("github-token")
+    assert_equal "read", scan.fetch("permissions").fetch("packages")
+    scan_build = scan.fetch("steps").find { |step| step.fetch("run", "").include?("./gradlew testClasses") }
+    assert_equal "x-access-token", scan_build.fetch("env").fetch("ORG_GRADLE_PROJECT_githubUser")
+    assert_equal "${{ github.token }}", scan_build.fetch("env").fetch("ORG_GRADLE_PROJECT_githubPassword")
   end
 end
 

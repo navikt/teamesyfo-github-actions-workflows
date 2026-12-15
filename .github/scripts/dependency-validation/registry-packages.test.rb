@@ -20,6 +20,12 @@ class RegistryPackagesTest < Minitest::Test
     assert_equal %w[@navikt/example@2.0.0 @navikt/example@2.0.1-rc.1 @nais/apm@1.2.3], registry_packages(lock.to_yaml)
   end
 
+  def test_reads_every_document_in_a_pnpm_lockfile
+    manager = { "lockfileVersion" => "9.0", "packages" => { "@pnpm/exe@12.4.1" => {} } }
+    project = { "lockfileVersion" => "9.0", "packages" => { "@navikt/example@1.0.0" => {} } }
+    assert_equal %w[@navikt/example@1.0.0], registry_packages(manager.to_yaml + project.to_yaml)
+  end
+
   def test_rejects_ranges_urls_and_extra_command_arguments
     ["latest", "^1.2.3", "1.2.3-01", "1.2.9007199254740992", "1.2.3 --registry=other", "1.2.3\n--offline",
      "https://example.invalid/file.tgz", "file:../something", "1.2.3(foo@4)"].each do |version|
@@ -36,14 +42,14 @@ class RegistryPackagesTest < Minitest::Test
   def test_prefetch_preserves_the_registry_timestamps_for_both_versions
     Dir.mktmpdir do |dir|
       File.write("#{dir}/packages", "@navikt/example@1.0.0\n@navikt/example@2.0.0\n")
-      File.write("#{dir}/corepack", "#!/bin/sh\nexit 0\n")
+      File.write("#{dir}/pnpm", "#!/bin/sh\n[ \"$1\" = \"--version\" ] && { echo 11.3.0; exit 0; }\nexit 0\n")
       File.write("#{dir}/curl", <<~'SH')
         #!/bin/sh
         for url do :; done
         test "$url" = 'https://npm.pkg.github.com/@navikt%2Fexample' || exit 1
         echo '{"name":"@navikt/example","time":{"1.0.0":"2024-01-01T00:00:00Z","2.0.0":"2026-12-04T00:00:00Z"}}'
       SH
-      File.chmod(0o755, "#{dir}/corepack", "#{dir}/curl")
+      File.chmod(0o755, "#{dir}/pnpm", "#{dir}/curl")
       env = { "PATH" => "#{dir}:#{ENV.fetch("PATH")}", "NPM_AUTH_TOKEN" => "fixture", "pnpm_config_cache_dir" => dir }
       assert system(env, "bash", File.join(__dir__, "prefetch-pnpm.sh"), chdir: dir)
       file = "#{dir}/v11/metadata-full/npm.pkg.github.com/@navikt/example.jsonl"
