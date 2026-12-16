@@ -45,7 +45,8 @@ The same rule decides which updates the `automerge` job merges and which updates
 | Patch or minor update, in every ecosystem | ✅ Yes, through the merge queue | Every update in a grouped PR must be automergeable |
 | GitHub action pinned to a commit that moves to a new commit | ✅ Yes, through the merge queue | Dependabot gives no update type for such an update. The pull request may change only workflows and action manifests |
 | Major update, also of GitHub Actions | ❌ No | Copilot review, then a human decides |
-| Update of `navikt/teamesyfo-github-actions-workflows` | ❌ No | Copilot review, then a human decides. The pin decides which code runs with the App key |
+| Update of `navikt/teamesyfo-github-actions-workflows` or `navikt/dependenator` | ❌ No | A human reviews the code that can use the App key |
+| Changes to `.github/workflows/*.lock.yml` or `*.lock.yaml`, including renames | ❌ No | Regenerate the workflow from its source and review the result |
 | Update without valid Dependabot metadata in the commit | ❌ No | Copilot review, then a human decides |
 
 The update types come from the metadata block that Dependabot adds to its commit message. Every entry in the block must have a name and a version that are not empty or `null`, and no field may occur twice in an entry. Otherwise the update is left for a human. A major update of a GitHub action can change its inputs, outputs or permissions, so the policy treats it as any other major update.
@@ -143,7 +144,7 @@ jobs:
 ```
 
 - Pin the workflow to the full commit SHA of a [release](#releases), with the version as a comment. The workflow uses the App key, so a change on `main` in this repository should not reach your repository before you update the pin. Dependabot proposes the next release as a new pin, but v2 never automerges it.
-- If `dependabot.yml` groups GitHub Actions updates, exclude this repository from the group. Otherwise the new pin lands in the same pull request as other action updates, and v2 automerges none of them:
+- If `dependabot.yml` groups GitHub Actions updates, exclude both workflow repositories from the group. Otherwise the new pin lands in the same pull request as other action updates, and v2 automerges none of them:
 
   ```yaml
   groups:
@@ -152,6 +153,7 @@ jobs:
         - "*"
       exclude-patterns:
         - "navikt/teamesyfo-github-actions-workflows*"
+        - "navikt/dependenator*"
   ```
 - Set an explicit weekday time in `Europe/Oslo` for each package ecosystem in `dependabot.yml`. Nightly consumers stagger these checks between 01:11 and 01:47. A patch or minor that entered the queue before 07:00 can finish its required checks and merge later.
 - Add `exclude-paths` to the `github-actions` entry in `dependabot.yml`, so Dependabot does not change the compiled [gh-aw](dependabot-copilot-fix.md) lock files:

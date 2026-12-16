@@ -100,6 +100,9 @@ describe('classifyUpdate', () => {
     ['a GitHub Actions update to a new commit', [commitUpdate], 'github_actions', true],
     ['a GitHub Actions group with a commit and a patch update', [commitUpdate, { updateType: PATCH }], 'github_actions', true],
     ['a GitHub Actions update to a tag without update type', [{ version: 'v2', updateType: null }], 'github_actions', false],
+    ['a Dependenator action pin in a group', [commitUpdate, { ...commitUpdate, name: 'Navikt/Dependenator/actions/automerge' }], 'github_actions', false],
+    ['a patch of Dependenator', [{ name: 'navikt/dependenator', updateType: PATCH }], 'github_actions', false],
+    ['a different action with the same prefix', [{ ...commitUpdate, name: 'navikt/dependenator-example' }], 'github_actions', true],
     ['a commit update outside GitHub Actions', [commitUpdate], 'gitsubmodule', false],
     [
       'a commit update of the repository that holds this workflow',
@@ -573,6 +576,11 @@ describe('findMergeCandidates', () => {
   const notSelected = [
     ['a semver-major update', { updateType: MAJOR }],
     ['a semver-major GitHub Actions update', { updateType: MAJOR, head: actionsBranch }],
+    ['a patch without files', { files: [] }],
+    ['a patch with a partial file list', { changed_files: 2 }],
+    ['a patch of a generated workflow on a custom branch', { files: [{ filename: '.github/workflows/report.lock.yaml' }] }],
+    ['a generated workflow moved to a regular file', { files: [{ filename: 'report.yml', previous_filename: '.github/workflows/report.lock.yml' }] }],
+    ['a patch of a generated workflow', { head: actionsBranch, files: [{ filename: '.github/workflows/dependenator.lock.yml' }] }],
     ['a draft', { draft: true }],
     ['an extra commit', { commits: [...dependabotPr().commits, extraCommit] }],
     ['a PR from a fork', { head: { ...dependabotPr().head, repo: { full_name: 'someone/app' } } }],
@@ -596,6 +604,7 @@ describe('findMergeCandidates', () => {
   // Such an update has no update type, and a repository can rename Dependabot branches.
   const actionCommitFiles = [
     ['changes only workflows and action manifests', ACTION_MANIFESTS, true],
+    ['changes a compiled workflow too', [...ACTION_MANIFESTS, { filename: '.github/workflows/dependenator.lock.yml' }], false],
     ['also changes another file', [...ACTION_MANIFESTS, { filename: 'package.json' }], false],
     ['renames another file to a workflow', [{ filename: '.github/workflows/build.yaml', previous_filename: 'build.sh' }], false],
     ['changes more files than GitHub lists', Array(3000).fill(ACTION_MANIFESTS[0]), false],
@@ -797,6 +806,11 @@ describe('approveAndMerge', () => {
   for (const [name, overrides] of [
     ['a PR opened by a maintainer', { user: { login: 'maintainer' } }],
     ['a major npm update', { updateType: MAJOR }],
+    ['a generated workflow', actionCommitUpdate([{ filename: '.github/workflows/dependenator.lock.yml' }])],
+    ['a Dependenator workflow pin', {
+      ...actionCommitUpdate(ACTION_MANIFESTS),
+      message: dependabotMessage({ name: 'navikt/dependenator/.github/workflows/automerge.yaml', version: ACTION_SHA }),
+    }],
   ]) {
     it(`rejects a well-formed candidate for ${name} before requesting a merge`, async () => {
       const { writes, core } = await run([dependabotPr(overrides)], candidate)
