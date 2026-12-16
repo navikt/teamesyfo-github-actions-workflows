@@ -89,6 +89,31 @@ class LockfileWorkflowTest < Minitest::Test
     git("--git-dir=#{@remote}", "rev-parse", "refs/heads/#{@branch}")
   end
 
+  def test_ci_logs_are_bounded_and_filtered
+    workflow = YAML.safe_load(File.read(WORKFLOW).split(/^---\s*$/, 3).fetch(1))
+    step = workflow.fetch("pre-agent-steps").find { |item| item["name"].include?("logger fra feilede") }
+    dir = File.join(@tmp, "logs")
+    script = step.fetch("run").sub("/tmp/gh-aw/agent/ci-logs", dir)
+    @env.merge!("GH_TOKEN" => "fixture", "GITHUB_API_URL" => "https://example.invalid",
+                "HEAD_SHA" => @env.fetch("VALIDATED_SHA"))
+    out, status = run_step(<<~'SH' + script)
+      gh() { printf '321\n'; }
+      curl() {
+        for n in {1..150}; do echo "FAIL test $n"; done
+        echo 'Authorization: fixture error'
+        echo 'unexpected value someone@example.invalid'
+        echo 'Exception 00000000000'
+        echo 'unrelated output'
+        echo '2026-01-01T11:00:00.123Z Error TS2322: Expected string'
+      }
+    SH
+    assert status.success?, out
+    log = File.read(File.join(dir, "321.log"))
+    assert_includes log, "Error TS2322: Expected string"
+    assert_equal 100, log.lines.length
+    refute_match(/fixture|@|00000000000|unrelated|2026-01-01/, log + out)
+  end
+
   def test_preparation_precedes_every_push
     guard = JOBS.fetch("package_guard")
     assert_equal({ "contents" => "read", "packages" => "read" }, guard.fetch("permissions"))
@@ -146,11 +171,37 @@ class LockfileWorkflowTest < Minitest::Test
     assert_empty git("status", "--porcelain")
   end
 
-  def test_analysis_without_a_patch_skips_lockfile_preparation
+  def test_push_without_verifiable_changes_is_rejected
     FileUtils.mkdir_p(File.join(@tmp, "copilot-fix-agent"))
-    out, status = run_step(APPLY)
+    assert_match(/mangler endringer/, guard_step("apply", success: false).fetch("reason"))
+  end
+
+  def test_rejects_non_regular_files_before_path_checks
+    artifacts = File.join(@tmp, "copilot-fix-agent")
+    FileUtils.mkdir_p(artifacts)
+    File.symlink("package.json", File.join(@repo, "alias.ts"))
+    git("add", "alias.ts")
+    git("commit", "-qm", "Link")
+    git("bundle", "create", File.join(artifacts, "aw-fix.bundle"), @branch, "^#{@env.fetch("VALIDATED_SHA")}")
+    git("checkout", "--quiet", "--detach", @default_sha)
+    assert_match(/filtype/, guard_step("apply", success: false).fetch("reason"))
+  end
+
+  def test_head_guard_revalidates_target_and_identity
+    guard = JOBS.fetch("head_guard").fetch("steps").first.fetch("run")
+    @env.merge!("NUMBER" => "44", "EXPECTED" => @env.fetch("VALIDATED_SHA"), "BRANCH" => @branch,
+                "BASE" => "main", "GITHUB_REF" => "refs/heads/main")
+    pr = {state: "open", user: {login: "dependabot[bot]"}, base: {ref: "main", repo: {id: 1}},
+          head: {ref: @branch, repo: {id: 1}, sha: @env.fetch("EXPECTED")}}
+    script = "gh() { cat fixture.json; }\n" + guard
+    write("fixture.json", JSON.generate(pr))
+    out, status = run_step(script)
     assert status.success?, out
-    assert_empty File.read(@env.fetch("GITHUB_OUTPUT"))
+    [{state: "closed"}, {user: {login: "someone"}}, {base: {ref: "other", repo: {id: 1}}},
+     {head: pr[:head].merge(repo: {id: 2})}, {head: pr[:head].merge(sha: "f" * 40)}].each do |change|
+      write("fixture.json", JSON.generate(pr.merge(change)))
+      refute run_step(script).last.success?
+    end
   end
 
   # The fixture has no external dependencies. npm creates the baseline with
@@ -352,12 +403,13 @@ class CodeQLKotlinFallbackWorkflowTest < Minitest::Test
     probe = jobs.fetch("codeql-probe")
     scan = jobs.fetch("scan")
     assert_includes probe.fetch("if"), "contains(needs.select.outputs.languages, 'java-kotlin')"
-    assert_equal "${{ needs.select.outputs.head }}", probe.fetch("steps")[1].fetch("with").fetch("ref")
+    assert_equal "${{ needs.select.outputs.head }}", probe.fetch("steps").first.fetch("with").fetch("ref")
     assert_includes scan.fetch("needs"), "codeql-probe"
     assert_includes scan.fetch("steps").find { |step| step["uses"].to_s.include?("codeql-action/init@") }.fetch("with").fetch("tools"), "needs.codeql-probe.outputs.tools"
     # The PR's Gradle build runs code from the PR, so it gets no token, as in the build job.
     assert_equal({ "contents" => "read" }, probe.fetch("permissions"))
     probe_build = probe.fetch("steps").find { |step| step["id"] == "build" }
+    assert_equal "$/actions/codeql-kotlin-build", probe_build.fetch("uses")
     refute probe_build.fetch("with").key?("github-token")
     assert_equal({ "contents" => "read" }, scan.fetch("permissions"))
     scan_build = scan.fetch("steps").find { |step| step.fetch("run", "").include?("./gradlew testClasses") }

@@ -31,7 +31,7 @@ on:
         type: boolean
         default: false
       copilot-review:
-        description: "Request a Copilot code review of the Dependabot PRs that need a human. Set to false in a repository that runs dependabot-copilot-fix, which analyses those PRs itself. See docs/dependabot-copilot-fix.md."
+        description: "Request a Copilot code review of the Dependabot PRs that need a human. Set to false in a repository that runs Dependenator, which analyses those PRs itself. See docs/dependabot-copilot-fix.md."
         type: boolean
         required: false
         default: true

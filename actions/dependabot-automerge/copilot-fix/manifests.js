@@ -38,6 +38,10 @@ function pathProblem(file, { workflows }) {
   if (parts.length === 1 && LOCKFILES.has(file)) return null
   if (MANAGER.test(name)) return 'styrer pakkeinstallasjonen'
   if (workflows && parts.length === 3 && parts[0] === '.github' && parts[1] === 'workflows') return null
+  // Mixed Gradle/pnpm projects can update their wrapper alongside a catalog.
+  // Only the incoming PR's pnpm check ignores this file. Never accept it
+  // as part of the agent's own change.
+  if (workflows && /(?:^|\/)gradle\/wrapper\/gradle-wrapper\.properties$/.test(file)) return null
   // Nais manifests and their environment files, such as nais/envs/.env.dev.
   if ((parts[0] === '.nais' && parts.length > 1) || parts.slice(0, -1).includes('nais')) return null
   if (name === 'package.json' || SOURCE.test(name) || GRADLE.test(file)) return null
@@ -51,13 +55,24 @@ function describe(file, problem) {
 // Returns a problem for each path that the agent may not change.
 function checkPaths(paths) {
   return paths.flatMap((file) => {
-    const problem = pathProblem(file, { workflows: false })
+    const parts = file.toLowerCase().split('/')
+    const name = parts.at(-1)
+    const forbidden = parts.some(part => ['.git', '.github', '.gitlab', '.husky', '.vscode', '.idea', '.devcontainer', 'node_modules', 'gradle-wrapper'].includes(part))
+    const nais = parts.slice(0, -1).some(part => part === 'nais' || part === '.nais')
+    let problem = pathProblem(file, { workflows: false })
+    if (forbidden || parts.some(part => !part || part === '.' || part === '..') || /[\\\uFFFD]/.test(file)) {
+      problem = 'ligger utenfor tillatte mapper'
+    } else if (LOCKFILES.has(file) || (name === 'package.json' && file !== 'package.json')) {
+      problem = 'er en beskyttet pakkefil'
+    } else if (nais && !/\.(?:ya?ml|json)$/.test(name) && !/^\.env\.[a-z0-9_-]+$/.test(name)) {
+      problem = 'er ikke en tillatt Nais-fil'
+    }
     return problem ? [describe(file, problem)] : []
   })
 }
 
 function mode(root, commit, file) {
-  return git(root, ['ls-tree', commit, '--', file]).split(' ')[0]
+  return git(root, ['--literal-pathspecs', 'ls-tree', commit, '--', file]).split(' ')[0]
 }
 
 // Returns { manifests, lockfile, tool, problems } for the change from base to
@@ -93,7 +108,7 @@ function checkChange(base, head, { root = '.', workflows = false } = {}) {
 }
 
 function report(problems) {
-  const reason = problems.join('; ').slice(0, 1000)
+  const reason = problems.join('; ').replace(/[\0-\x1f\x7f]/g, '?').slice(0, 1000)
   if (problems.length > 0) console.log(`::error::Pakkeoppsettet støttes ikke: ${reason}`)
   return reason
 }

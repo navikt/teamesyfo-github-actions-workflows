@@ -81,9 +81,28 @@ test('accepts workflow definitions only when asked', (t) => {
   assert.deepEqual(checkChange(base, head, { root: repo.dir, workflows: true }).problems, [])
 })
 
+test('Gradle wrapper properties are inert during pnpm install but never writable by the agent', (t) => {
+  const repo = workspace(t)
+  const file = 'apps/backend/gradle/wrapper/gradle-wrapper.properties'
+  const { base, head } = repo.change({ [file]: 'distributionUrl=fixture\n' })
+  assert.deepEqual(checkChange(base, head, { root: repo.dir, workflows: true }).problems, [])
+  assert.equal(checkChange(base, head, { root: repo.dir }).problems.length, 1)
+  assert.equal(checkPaths([file]).length, 1)
+  assert.equal(check(t, workspace(t), { 'gradle/wrapper/gradle-wrapper.jar': 'x' }, { workflows: true }).problems.length, 1)
+})
+
 test('checks the paths in the agent commit with the same rules', () => {
   assert.deepEqual(checkPaths(['src/a.ts', 'apps/web/.storybook/main.ts', 'nais/envs/.env.dev', 'package.json', 'build.gradle.kts']), [])
   const problems = checkPaths(['.pnpmfile.cjs', 'node_modules/x/index.js', '.github/workflows/ci.yaml'])
   assert.equal(problems.length, 3)
   assert.match(problems[0], /^`\.pnpmfile\.cjs` styrer pakkeinstallasjonen/)
+})
+
+test('agent changes exclude lockfiles, nested manifests, automation and non-manifest Nais files', () => {
+  for (const file of ['pnpm-lock.yaml', 'package-lock.json', 'packages/lib/package.json',
+    '.github/actions/tool/index.js', '.github/dependenator.json', '.vscode/tasks.json', '.husky/run.js',
+    'nais/app.js', 'nais/notes.txt', 'src/../settings.json', 'apps/api/nais/package.json']) {
+    assert.equal(checkPaths([file]).length, 1, file)
+  }
+  assert.deepEqual(checkPaths(['.nais/app.yaml', 'apps/api/nais/dev.json', 'apps/api/src/main.kt']), [])
 })

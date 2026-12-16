@@ -20,28 +20,44 @@ function openAtHead(pull, repo, branch, sha) {
 }
 
 function assessment(comment, pull, env, repository) {
-  if (comment.user?.id !== BOT_ID || comment.user?.login !== 'github-actions[bot]' || comment.issue_url !== pull.issue_url) return null
+  if (comment.user?.id !== BOT_ID || comment.user?.login !== 'github-actions[bot]' ||
+      comment.performed_via_github_app?.id !== ACTIONS_APP_ID || comment.issue_url !== pull.issue_url) return null
   const lines = comment.body.trimEnd().split('\n')
   const initial = lines.at(-1).match(HEAD_MARKER)?.[1]
   const provenance = lines.filter(line => line.startsWith('<!-- gh-aw-execution: '))
   const markers = lines.filter(line => line.startsWith('<!-- dependency-validation '))
-  if (!initial || provenance.length !== 1 || markers.length !== 1) return null
+  if (!initial || lines.filter(line => HEAD_MARKER.test(line)).length !== 1 || provenance.length !== 1 || markers.length !== 1) return null
   const raw = provenance[0].match(/^<!-- gh-aw-execution: (\{.*\}) -->$/)
   if (!raw) return null
   let data
   try { data = JSON.parse(raw[1]) } catch { return null }
-  if (data.repository !== repository.full_name || data.repo_id !== String(repository.id) ||
+  if (data?.version !== 1 || data.repository !== repository.full_name || data.repo_id !== String(repository.id) ||
       data.aw_workflow_id !== 'dependabot-copilot-fix' || data.run_id !== env.ANALYSIS_RUN ||
       data.run_attempt !== '1' || data.publishing_job?.key !== 'safe_outputs' ||
       !positive(data.publishing_job.check_run_id)) return null
   const marker = markers[0].match(HANDOFF)
   if (!marker || marker[1] !== env.ANALYSIS_RUN || marker[2] !== env.EXPECTED_HEAD) return null
-  return { initial, verdict: marker[3] }
+  const statements = lines.filter(line => line.startsWith('**Vurdering:**'))
+  if (marker[3] === 'ready' && (statements.length !== 1 ||
+      statements[0] !== '**Vurdering:** Klar for review etter grønn validering.')) return null
+  return { initial, verdict: marker[3], jobId: Number(data.publishing_job.check_run_id) }
+}
+
+// GitHub Actions is shared by all workflows in the repository. Check the
+// actual publisher and its time window rather than trusting a comment marker.
+async function verifyPublisher(github, api, analysisRun, comment, jobId) {
+  const { data: job } = await github.request('GET /repos/{owner}/{repo}/actions/jobs/{job_id}', { ...api, job_id: jobId })
+  const created = Date.parse(comment.created_at)
+  if (job.id !== jobId || job.run_id !== analysisRun.id || job.run_attempt !== 1 ||
+      job.name !== 'safe_outputs' || job.head_sha !== analysisRun.head_sha ||
+      job.status !== 'completed' || job.conclusion !== 'success' ||
+      !(Date.parse(job.started_at) <= created && created <= Date.parse(job.completed_at))) {
+    throw Error('Kunne ikke bekrefte jobben som publiserte vurderingen.')
+  }
 }
 
 // conflict: GitHub has found that the PR cannot be merged into the default branch.
-// gate: required checks that the report sets green because PR CI awaits approval.
-function summary(env, assessed, runUrl, { conflict = false, gate = [] } = {}) {
+function summary(env, assessed, runUrl, { conflict = false, unknown = false, waiting = false } = {}) {
   const build = env.BUILD_RESULT
   const scan = env.SCAN_RESULT
   const smoke = env.SMOKE_RESULT
@@ -50,18 +66,17 @@ function summary(env, assessed, runUrl, { conflict = false, gate = [] } = {}) {
     build === 'success' && scan === 'success' && env.CHECKS_RESULT === 'success' &&
     (smoke === 'success' || (smoke === 'skipped' && env.PROFILE !== 'next-demo')) &&
     (deploy === 'success' || deploy === 'skipped')
-  const ready = complete && assessed.verdict === 'ready' && !conflict
+  const ready = complete && assessed.verdict === 'ready' && !conflict && !unknown
   let conclusion
   if (!complete) conclusion = 'Valideringen er ufullstendig eller har feilet. Gjennomgå kjøringen før review.'
   else if (assessed.verdict !== 'ready') conclusion = 'De automatiske kontrollene besto. Vurderingen over krever manuell oppfølging.'
   else if (conflict) conclusion = 'De automatiske kontrollene besto, men PR-en har konflikt med default-branchen og må oppdateres før review.'
+  else if (unknown) conclusion = 'GitHub har ikke bekreftet at PR-en kan flettes. Kjør valideringen på nytt når statusen er klar.'
   else if (assessed.initial === env.EXPECTED_HEAD) conclusion = 'Vurdert som trygg å ta til review uten kodeendring. De planlagte kontrollene besto på denne commiten.'
   else conclusion = 'Endringene er klare til menneskelig review. De planlagte kontrollene besto på denne commiten.'
   const result = value => STATUS.get(value) ?? 'mangler resultat'
-  const note = ready && gate.length > 0
-    ? ['Vanlig CI på PR-en venter på godkjenning fordi workflowen pushet endringen. Valideringen erstatter den her: ' +
-      `${gate.map(name => `\`${name}\``).join(', ')} er satt til grønn for denne commiten, og merge-køen kjører full CI før merge. ` +
-      'Godkjenn kjøringene under Actions hvis du vil deploye PR-en til dev først.', '']
+  const note = ready && waiting
+    ? ['Vanlig PR-CI venter på godkjenning. Gjennomgå diffen og godkjenn kjøringen i Actions. Valideringen erstatter ingen påkrevde sjekker.', '']
     : []
   const body = [
     '### Validering', '', conclusion, '', ...note,
@@ -102,36 +117,13 @@ function updateBody(body, text, run, attempt) {
   return [lines.join('\n').trimEnd(), `${prefix}${run} ${attempt} -->\n${text}\n${end}`, last].join('\n\n')
 }
 
-// A push with GITHUB_TOKEN leaves PR CI waiting for approval, so a required
-// check never reports. Where a merge queue runs full CI before merge, the
-// validation stands in for the required GitHub Actions checks that are missing.
-// Returns their names. Without permission to read or create checks, the report
-// falls back to leaving the runs for a person to approve.
-async function waitingGate({ github, api, branch, sha }) {
-  const { data: { workflow_runs: runs } } = await github.rest.actions.listWorkflowRunsForRepo({ ...api, head_sha: sha, status: 'action_required', per_page: 100 })
-  if (!runs.some(run => run.event === 'pull_request')) return []
-  const { data: rules } = await github.rest.repos.getBranchRules({ ...api, branch, per_page: 100 })
-  if (!rules.some(rule => rule.type === 'merge_queue')) return []
-  const required = rules.filter(rule => rule.type === 'required_status_checks')
-    .flatMap(rule => rule.parameters?.required_status_checks ?? [])
-    .filter(check => check.integration_id == null || check.integration_id === ACTIONS_APP_ID)
-    .map(check => check.context)
-  const reported = new Set((await github.paginate(github.rest.checks.listForRef, { ...api, ref: sha, per_page: 100 })).map(run => run.name))
-  return [...new Set(required)].filter(name => !reported.has(name))
-}
-
-async function standIn({ github, api, branch, sha, url, info }) {
-  try {
-    const gate = await waitingGate({ github, api, branch, sha })
-    for (const name of gate) {
-      await github.rest.checks.create({ ...api, name, head_sha: sha, status: 'completed', conclusion: 'success', details_url: url,
-        output: { title: 'Erstattet av avhengighetsvalideringen', summary: `[Valideringen](${url}) besto for denne commiten. Vanlig CI venter på godkjenning, og merge-køen kjører full CI før merge.` } })
-    }
-    return gate
-  } catch (error) {
-    info(`Kunne ikke sette påkrevde sjekker: ${error.message}`)
-    return []
-  }
+// PR workflows may wait for approval after a bot push. Give the reviewer
+// the next step, but never create a check on behalf of another workflow.
+async function awaitingApproval(github, api, head) {
+  const { data } = await github.rest.actions.listWorkflowRunsForRepo({
+    ...api, head_sha: head, status: 'action_required', per_page: 100,
+  })
+  return data.workflow_runs.some(run => run.event === 'pull_request')
 }
 
 async function report({ github, context, env, info }) {
@@ -156,13 +148,15 @@ async function report({ github, context, env, info }) {
   const pull = await current()
   if (!same(pull)) return info('PR-en er lukket eller har byttet commit.')
   const analysisRun = (await github.rest.actions.getWorkflowRun({ ...api, run_id: Number(env.ANALYSIS_RUN) })).data
-  if (analysisRun.event !== 'workflow_dispatch' || analysisRun.path !== '.github/workflows/dependabot-copilot-fix.lock.yml' ||
+  if (analysisRun.id !== Number(env.ANALYSIS_RUN) || !SHA.test(analysisRun.head_sha) ||
+      analysisRun.event !== 'workflow_dispatch' || analysisRun.path !== '.github/workflows/dependabot-copilot-fix.lock.yml' ||
       analysisRun.head_branch !== repository.default_branch || analysisRun.head_repository?.id !== repository.id) {
     throw Error('Vurderingen er ikke fra forventet workflow på default-branchen.')
   }
   const comment = (await github.rest.issues.getComment(commentApi)).data
   const assessed = assessment(comment, pull, env, repository)
-  if (!assessed) throw Error('Fant ingen bekreftet vurdering av denne PR-commiten.')
+  if (comment.id !== Number(env.COMMENT_ID) || !assessed) throw Error('Fant ingen bekreftet vurdering av denne PR-commiten.')
+  await verifyPublisher(github, api, analysisRun, comment, assessed.jobId)
   // A second assessment can request manual follow-up on the same commit.
   // An older validation must not undo that decision or promote its own result.
   const comments = await github.paginate(github.rest.issues.listComments, { ...api, issue_number: Number(env.PR_NUMBER), per_page: 100 })
@@ -175,20 +169,37 @@ async function report({ github, context, env, info }) {
     }
   }
   const url = `${context.serverUrl}/${repository.full_name}/actions/runs/${run}/attempts/${env.GITHUB_RUN_ATTEMPT}`
-  const options = { conflict: pull.mergeable === false }
-  const { ready, body } = summary(env, assessed, url, options)
-  if (updateBody(comment.body, body, run, env.GITHUB_RUN_ATTEMPT) === null) return info('En nyere validering har allerede rapportert.')
   const latest = await current()
   if (!same(latest)) return info('PR-head endret seg før rapportering.')
-  // The checks exist before the comment names them and the PR becomes ready.
-  const gate = ready ? await standIn({ github, api, branch: repository.default_branch, sha: env.EXPECTED_HEAD, url, info }) : []
-  const updated = updateBody(comment.body, summary(env, assessed, url, { ...options, gate }).body, run, env.GITHUB_RUN_ATTEMPT)
-  if (updated !== comment.body) await github.rest.issues.updateComment({ ...commentApi, body: updated })
+  const options = { conflict: latest.mergeable === false || latest.mergeable_state === 'dirty', unknown: latest.mergeable == null }
+  const { ready } = summary(env, assessed, url, options)
+  if (ready) options.waiting = await awaitingApproval(github, api, env.EXPECTED_HEAD)
+  const updated = updateBody(comment.body, summary(env, assessed, url, options).body, run, env.GITHUB_RUN_ATTEMPT)
+  if (updated === null) return info('En nyere validering har allerede rapportert.')
+  const currentComment = (await github.rest.issues.getComment(commentApi)).data
+  if (currentComment.body !== comment.body) return info('Vurderingen ble endret under rapportering.')
   const beforeToggle = await current()
   if (!same(beforeToggle)) return info('PR-head endret seg før oppdatering av draft-status.')
-  if (await changeDraft(beforeToggle, !ready) && ready) {
+  const canMerge = pr => pr.mergeable === true && pr.mergeable_state !== 'dirty'
+  const promote = ready && canMerge(beforeToggle)
+  const blocked = pr => updateBody(comment.body, summary(env, assessed, url, {
+    conflict: pr.mergeable === false || pr.mergeable_state === 'dirty', unknown: pr.mergeable == null,
+  }).body, run, env.GITHUB_RUN_ATTEMPT)
+  const body = ready && !promote ? blocked(beforeToggle) : updated
+  if (body !== comment.body) await github.rest.issues.updateComment({ ...commentApi, body })
+  if (beforeToggle.draft === !promote) return
+  const beforeMutation = await current()
+  if (!same(beforeMutation)) return info('PR-head endret seg etter rapportering.')
+  if (promote && !canMerge(beforeMutation)) {
+    await github.rest.issues.updateComment({ ...commentApi, body: blocked(beforeMutation) })
+    return
+  }
+  if (await changeDraft(beforeMutation, !promote) && promote) {
     const after = await current()
-    if (!same(after) && after.state === 'open') await changeDraft(after, true)
+    if (after.state === 'open' && (!same(after) || !canMerge(after))) {
+      await changeDraft(after, true)
+      if (same(after)) await github.rest.issues.updateComment({ ...commentApi, body: blocked(after) })
+    }
   }
 }
 module.exports = { assessment, report, summary, updateBody }

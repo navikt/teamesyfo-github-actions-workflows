@@ -4,6 +4,7 @@ import collections
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 
 
@@ -22,6 +23,8 @@ def read_findings(directory):
                 raise ValueError("Unexpected SARIF producer")
             if any(not item.get("executionSuccessful", True) for item in run.get("invocations", [])):
                 raise ValueError("CodeQL reported an incomplete analysis")
+            if not isinstance(run["results"], list):
+                raise ValueError("Invalid CodeQL results")
             for result in run["results"]:
                 if result.get("kind", "fail") not in ("fail", "review", "open"):
                     continue
@@ -34,6 +37,25 @@ def read_findings(directory):
     return findings
 
 
+def load_findings(directory, revision, language):
+    # Treat files from the scan runner as untrusted input. A digest confirms
+    # transport integrity, not the origin or the meaning of the contents.
+    path = directory / f"dependency-scan-{revision}-{language}.json"
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 8 * 1024 * 1024:
+        raise ValueError("Missing or invalid CodeQL artifact")
+    report = json.loads(path.read_bytes())
+    expected = os.environ["HEAD_SHA" if revision == "head" else "BASE_SHA"]
+    if (not isinstance(report, dict) or set(report) != {"sha", "language", "findings"}
+            or report["sha"] != expected or report["language"] != language):
+        raise ValueError("CodeQL report does not match the expected commit or language")
+    findings = report["findings"]
+    if not isinstance(findings, dict) or any(
+            not re.fullmatch(r"[a-f0-9]{64}", digest) or type(count) is not int or count <= 0
+            for digest, count in findings.items()):
+        raise ValueError("Invalid CodeQL counts")
+    return collections.Counter(findings)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=["summarize", "compare"])
@@ -41,7 +63,8 @@ def main():
     parser.add_argument("languages", nargs="?", help="JSON list of the analysed languages")
     args = parser.parse_args()
     if args.operation == "summarize":
-        print(json.dumps({"sha": os.environ["TARGET"], "findings": read_findings(args.directory)}))
+        print(json.dumps({"sha": os.environ["TARGET"], "language": os.environ["LANGUAGE"],
+                          "findings": read_findings(args.directory)}))
         return
     try:
         languages = json.loads(args.languages or "")
@@ -52,14 +75,9 @@ def main():
         parser.error("unknown languages")
     count = 0
     for language in languages:
-        def load(revision):
-            file = args.directory / f"dependency-scan-{revision}-{language}" / "findings.json"
-            report = json.loads(file.read_bytes())
-            expected = os.environ["HEAD_SHA" if revision == "head" else "BASE_SHA"]
-            if report["sha"] != expected:
-                raise ValueError("CodeQL report does not match the expected commit")
-            return collections.Counter(report["findings"])
-        new = sum((load("head") - load("base")).values())
+        base = load_findings(args.directory, "base", language)
+        head = load_findings(args.directory, "head", language)
+        new = sum((head - base).values())
         print(f"{language}: {new} nye funn")
         count += new
     if count:

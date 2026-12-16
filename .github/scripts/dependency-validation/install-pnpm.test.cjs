@@ -8,25 +8,20 @@ const path = require('node:path')
 const script = path.join(__dirname, 'install-pnpm.sh')
 
 // Runs the script on a PR that updates a dependency in the root and in a
-// workspace package, and changes one more file. The pnpm configuration check
-// and the registry step are stubbed, so only the check of the PR's files
-// decides.
+// workspace package, and changes one more file.
 function install(file, content) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'install-pnpm-'))
   const project = path.join(root, 'project')
   const workspace = path.join(root, 'workspace')
   const tools = path.join(workspace, 'workflow/actions/dependabot-automerge/copilot-fix')
-  const scripts = path.join(workspace, 'workflow/.github/scripts/dependency-validation')
   const write = (name, text) => {
     fs.mkdirSync(path.dirname(path.join(project, name)), { recursive: true })
     fs.writeFileSync(path.join(project, name), text)
   }
-  for (const dir of [tools, scripts, path.join(root, 'temp')]) fs.mkdirSync(dir, { recursive: true })
-  for (const file of ['manifests.js', 'package-json.js']) {
+  for (const dir of [tools, path.join(root, 'temp')]) fs.mkdirSync(dir, { recursive: true })
+  for (const file of ['manifests.js', 'package-json.js', 'check-pnpm-config.rb']) {
     fs.copyFileSync(path.join(__dirname, '../../../actions/dependabot-automerge/copilot-fix', file), path.join(tools, file))
   }
-  fs.writeFileSync(path.join(tools, 'check-pnpm-config.rb'), '')
-  fs.writeFileSync(path.join(scripts, 'registry-packages.rb'), '')
   const git = (...args) => execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', ...args], { cwd: project, encoding: 'utf8' }).trim()
   try {
     const manifest = (version) => JSON.stringify({ packageManager: 'pnpm@11.0.0', dependencies: { example: version } })

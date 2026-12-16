@@ -13,6 +13,7 @@ const {
 } = require('./automerge')
 
 const HEAD = 'a'.repeat(40)
+const PR_SUITE = { app: { slug: 'github-actions' }, workflowRun: { event: 'pull_request' } }
 
 function dependabotMessage(...entries) {
   const yaml = entries
@@ -100,6 +101,8 @@ describe('classifyUpdate', () => {
     ['a GitHub Actions update to a new commit', [commitUpdate], 'github_actions', true],
     ['a GitHub Actions group with a commit and a patch update', [commitUpdate, { updateType: PATCH }], 'github_actions', true],
     ['a GitHub Actions update to a tag without update type', [{ version: 'v2', updateType: null }], 'github_actions', false],
+    ['a new product pin', [{ ...commitUpdate, name: 'Navikt/Dependenator/actions/automerge' }], 'github_actions', false],
+    ['a patch of the product', [{ name: 'navikt/dependenator', updateType: PATCH }], 'github_actions', false],
     ['a commit update outside GitHub Actions', [commitUpdate], 'gitsubmodule', false],
     [
       'a commit update of the repository that holds this workflow',
@@ -154,6 +157,8 @@ describe('summarizeChecks', () => {
     ['all checks green', [run('completed', 'success'), run('completed', 'skipped')], noStatus, [], 'success'],
     ['a check still running', [run('completed', 'success'), run('in_progress', null)], noStatus, [], 'pending'],
     ['a failed check', [run('completed', 'success'), run('completed', 'failure')], noStatus, [], 'blocked'],
+    ['a completed check with unknown result', [run('completed', 'success'), run('completed', null)], noStatus, [], 'blocked'],
+    ['a workflow with an unknown result', [run('completed', 'success')], noStatus, [workflowRun(1, 'unknown')], 'blocked'],
     ['only neutral checks', [run('completed', 'neutral')], noStatus, [], 'blocked'],
     ['a pending commit status', [run('completed', 'success')], { state: 'pending', total_count: 1 }, [], 'pending'],
     ['a failed commit status', [run('completed', 'success')], { state: 'failure', total_count: 1 }, [], 'blocked'],
@@ -219,6 +224,7 @@ describe('summarizeRequiredChecks', () => {
   const checkRun = (status, conclusion, isRequired = true) => ({
     __typename: 'CheckRun',
     name: 'Merge gate',
+    checkSuite: PR_SUITE,
     status,
     conclusion,
     isRequired,
@@ -230,7 +236,15 @@ describe('summarizeRequiredChecks', () => {
   })
   const cases = [
     ['a passed required check', commit([checkRun('COMPLETED', 'SUCCESS'), checkRun('COMPLETED', 'FAILURE', false)]), 'success'],
-    ['skipped and neutral required checks', commit([checkRun('COMPLETED', 'SKIPPED'), checkRun('COMPLETED', 'NEUTRAL')]), 'success'],
+    ['only skipped and neutral required checks', commit([checkRun('COMPLETED', 'SKIPPED'), checkRun('COMPLETED', 'NEUTRAL')]), 'blocked'],
+    ['a successful and a skipped required check', commit([checkRun('COMPLETED', 'SUCCESS'), checkRun('COMPLETED', 'SKIPPED')]), 'success'],
+    ['an external CI app', commit([{ ...checkRun('COMPLETED', 'SUCCESS'), checkSuite: { app: { slug: 'external' } } }]), 'success'],
+    ['an unknown CI app', commit([{ ...checkRun('COMPLETED', 'SUCCESS'), checkSuite: {} }]), 'blocked'],
+    ...['workflow_dispatch', 'schedule', 'workflow_run', undefined].map((event) => [
+      'an ineligible workflow source ' + event,
+      commit([{ ...checkRun('COMPLETED', 'SUCCESS'), checkSuite: { ...PR_SUITE, workflowRun: { event } } }]),
+      'blocked',
+    ]),
     ['a passed required commit status', commit([status('SUCCESS')]), 'success'],
     ['no required check', commit([checkRun('COMPLETED', 'SUCCESS', false)]), 'blocked'],
     ['no checks at all', { oid: HEAD, statusCheckRollup: null }, 'blocked'],
@@ -319,7 +333,7 @@ function dependabotPr(overrides = {}) {
     combinedStatus: { state: 'pending', total_count: 0 },
     workflowRuns: [],
     rollupContexts: [
-      { __typename: 'CheckRun', name: 'build', status: 'COMPLETED', conclusion: 'SUCCESS', isRequired: true },
+      { __typename: 'CheckRun', name: 'build', status: 'COMPLETED', conclusion: 'SUCCESS', isRequired: true, checkSuite: PR_SUITE },
     ],
     isInMergeQueue: false,
     isMergeQueueEnabled: true,
@@ -352,6 +366,7 @@ function fakeGitHub({
   onApprove,
   failMergeQueueLookup = false,
   failEnqueue = false,
+  missingQueueEntry = false,
   failDismissal = false,
   failReviewRequest = false,
 }) {
@@ -371,6 +386,7 @@ function fakeGitHub({
     graphql: async (query, variables) => {
       if (query.includes('enqueuePullRequest')) {
         if (failEnqueue) throw new Error('The pull request cannot enter the merge queue')
+        if (missingQueueEntry) return { enqueuePullRequest: { mergeQueueEntry: null } }
         writes.enqueues.push({ by: login, ...variables })
         return { enqueuePullRequest: { mergeQueueEntry: { position: 1 } } }
       }
@@ -400,6 +416,8 @@ function fakeGitHub({
             id: p.node_id,
             state: p.state.toUpperCase(),
             isDraft: p.draft,
+            reviewDecision: p.reviewDecision,
+            autoMergeRequest: p.auto_merge,
             headRefOid: p.head.sha,
             baseRefName: p.base.ref,
             isInMergeQueue: p.isInMergeQueue,
@@ -572,8 +590,15 @@ describe('findMergeCandidates', () => {
   const actionsBranch = { ...dependabotPr().head, ref: 'dependabot/github_actions/actions/checkout-6.0.0' }
   const notSelected = [
     ['a semver-major update', { updateType: MAJOR }],
+    ['a patch without files', { files: [] }],
+    ['a patch with a partial list of files', { changed_files: 2 }],
+    ['a generated workflow under another ecosystem', { files: [{ filename: '.github/workflows/manual.lock.yaml' }] }],
+    ['a patch that moves a generated workflow', { files: [{ filename: 'index.js', previous_filename: '.github/workflows/manual.lock.yml' }] }],
+    ['an Actions patch with non-workflow changes', { head: actionsBranch, files: [{ filename: 'package.json' }] }],
+    ['a patch to a generated workflow', { updateType: PATCH, head: actionsBranch, files: [{ filename: '.github/workflows/agent.lock.yml' }] }],
     ['a semver-major GitHub Actions update', { updateType: MAJOR, head: actionsBranch }],
     ['a draft', { draft: true }],
+    ['a PR with native auto-merge enabled', { auto_merge: { enabled_at: '2026-12-10' } }],
     ['an extra commit', { commits: [...dependabotPr().commits, extraCommit] }],
     ['a PR from a fork', { head: { ...dependabotPr().head, repo: { full_name: 'someone/app' } } }],
     ['a PR opened by someone else', { user: { login: 'someone' } }],
@@ -654,6 +679,16 @@ describe('findMergeCandidates', () => {
     })
   }
 
+  it('withdraws the App approval when the same commit was removed from the queue', async () => {
+    const reviews = [
+      { id: 4, user: { login: 'maintainer' }, state: 'APPROVED', commit_id: HEAD },
+      { id: 5, user: { login: APP }, state: 'APPROVED', commit_id: HEAD },
+    ]
+    const { writes, candidates } = await find([dependabotPr({ queueEvents: [added, removed], reviews })])
+    assert.deepEqual(candidates, [])
+    assert.deepEqual(writes.dismissals, [{ by: ACTIONS, number: 1, review_id: 5 }])
+  })
+
   it('does not select a PR with more merge queue events than one page', async () => {
     const { core, candidates } = await find([dependabotPr({ queueEvents: [forcePush(other, HEAD)], moreQueueEvents: true })])
     assert.deepEqual(candidates, [])
@@ -723,6 +758,14 @@ describe('approveAndMerge', () => {
     assert.ok(core.logs.includes(`PR #1: requesting merge queue entry for commit ${HEAD} as ${APP}`))
   })
 
+  it('withdraws an approval when GitHub saved it but the response was lost', async () => {
+    const onApprove = () => { throw new Error('request timed out') }
+    const { writes, core } = await run([dependabotPr()], candidate, { onApprove })
+    assert.equal(core.failures.length, 1)
+    assert.deepEqual(writes.dismissals, [{ by: ACTIONS, number: 1, review_id: 100 }])
+    assert.deepEqual(writes.enqueues, [])
+  })
+
   it('does not approve again when the App has already approved the head commit', async () => {
     const approval = { id: 5, user: { login: APP }, state: 'APPROVED', commit_id: HEAD }
     const { writes } = await run([dependabotPr({ reviews: [approval] })], candidate)
@@ -749,6 +792,7 @@ describe('approveAndMerge', () => {
     const reviews = [5, 7].map((id) => ({ id, user: { login: APP }, state: 'APPROVED', commit_id: HEAD }))
     const { writes, core } = await run([dependabotPr({ reviews })], candidate, { failEnqueue: true, failDismissal: 5 })
     assert.match(core.warnings.join('\n'), /could not dismiss approval 5/)
+    assert.match(core.failures.join('\n'), /could not be withdrawn/)
     assert.deepEqual(writes.dismissals, [{ by: ACTIONS, number: 1, review_id: 7 }])
   })
 
@@ -837,6 +881,9 @@ describe('approveAndMerge', () => {
 
   const mergeFailures = [
     ['GitHub refuses the queue entry', { failEnqueue: true }, 'cannot enter the merge queue'],
+    ['a review blocks the PR during approval', { onApprove: (pr) => (pr.reviewDecision = 'CHANGES_REQUESTED') }, 'a reviewer has requested changes'],
+    ['GitHub auto-merge was enabled during approval', { onApprove: (pr) => (pr.auto_merge = {}) }, 'auto-merge is already enabled'],
+    ['GitHub returns no queue entry', { missingQueueEntry: true }, 'did not confirm the merge queue entry'],
     ['the head moves during the approval', { onApprove: (pr) => (pr.head = { ...pr.head, sha: 'd'.repeat(40) }) }, 'the head changed after approval'],
     ['it cannot tell whether the branch has a merge queue', { failMergeQueueLookup: true }, 'GraphQL is unavailable'],
     ['the merge queue is turned off during the approval', { onApprove: (pr) => (pr.isMergeQueueEnabled = false) }, 'has no merge queue'],
@@ -854,7 +901,7 @@ describe('approveAndMerge', () => {
       assert.equal(core.warnings.length, 1)
       assert.match(core.warnings[0], new RegExp(`not merged: .*${reason}`))
       const requestedQueueEntry = core.logs.includes(`PR #1: requesting merge queue entry for commit ${HEAD} as ${APP}`)
-      assert.equal(requestedQueueEntry, options.failEnqueue === true)
+      assert.equal(requestedQueueEntry, Boolean(options.failEnqueue || options.missingQueueEntry))
     })
   }
 
@@ -1020,7 +1067,7 @@ describe('selectCopilotFixCandidate', () => {
     commit_id: commitId,
   })
   const major = (overrides) => dependabotPr({ updateType: MAJOR, ...overrides })
-  // A PR that copilot-fix has labelled, with the marker that finalize adds to
+  // A PR that Dependenator has labelled, with the marker that finalize adds to
   // the analysis comment. Comments by others with the marker do not count.
   const analysed = (sha, overrides = {}) =>
     major({
@@ -1084,6 +1131,8 @@ describe('selectCopilotFixCandidate', () => {
       humanTrigger,
       '',
     ],
+    ['a patch with green checks but a failing status', dependabotPr({ combinedStatus: { total_count: 1, state: 'failure' } }), redTrigger, ''],
+    ['a patch with a failed workflow', dependabotPr({ workflowRuns: [{ status: 'completed', conclusion: 'failure' }] }), redTrigger, ''],
     ['a patch update with red CI', dependabotPr(red), redTrigger, ''],
     ['a major update with red CI', major(red), redTrigger, ''],
     ['a major update with red CI and a Copilot review', major({ ...red, reviews: [review()] }), redTrigger, '7'],
@@ -1122,6 +1171,9 @@ describe('selectCopilotFixCandidate', () => {
   }
 
   const skipped = [
+    ['an unsigned major update', major({ commits: [{ ...major().commits[0], commit: { verification: { verified: false } } }] })],
+    ['a major update restored by someone else', major({ activities: [{ ...major().activities[0], actor: { login: 'maintainer' } }] })],
+    ['a major update with no activity evidence', major({ activities: [] })],
     ['a patch update that v2 merges', dependabotPr()],
     ['a minor update that v2 merges', dependabotPr({ updateType: MINOR })],
     ['a GitHub Actions update to a new commit', dependabotPr(actionCommitUpdate(ACTION_MANIFESTS))],
@@ -1179,7 +1231,7 @@ describe('selectCopilotFixCandidate', () => {
   })
 
   it('starts the workflow for the oldest qualifying PR when no PR is given', async () => {
-    const skippedPull = dependabotPr()
+    const skippedPull = dependabotPr({ head: { ...dependabotPr().head, ref: 'dependabot/npm_and_yarn/other-1.0.1' } })
     const first = { ...major({ sha: 'b'.repeat(40) }), number: 2 }
     const second = { ...major({ sha: 'c'.repeat(40) }), number: 3 }
     const { core, writes } = await select([skippedPull, first, second], { requested: '' })
@@ -1227,7 +1279,7 @@ describe('selectCopilotFixCandidate', () => {
       })
     })
 
-    it('finds the whole fix when /copilot-fix analysed a head that already had it', async () => {
+    it('finds the whole fix when /dependenator analysed a head that already had it', async () => {
       const { core } = await select([recreated(RERUN, RERUN)])
       assert.equal(core.outputs.previous_fix, `${OLDER}...${RERUN}`)
     })
@@ -1248,7 +1300,7 @@ describe('selectCopilotFixCandidate', () => {
 
     it('analyses a rebased draft again also when v2 could merge the update', async () => {
       const pull = recreated(OLDER)
-      const minor = { ...pull.commits[0], commit: { message: dependabotMessage({ name: 'left-pad', version: '1.0.1', updateType: MINOR }) } }
+      const minor = { ...pull.commits[0], commit: { ...pull.commits[0].commit, message: dependabotMessage({ name: 'left-pad', version: '1.0.1', updateType: MINOR }) } }
       const { core } = await select([{ ...pull, commits: [minor], pastCommits: [{ ...earlierCommit('1.0.1'), commit: minor.commit }] }])
       assert.equal(core.outputs.trigger, rebasedTrigger)
     })
@@ -1256,6 +1308,7 @@ describe('selectCopilotFixCandidate', () => {
     const waiting = [
       ['CI is red', { checkRuns: [{ name: 'Analyze', status: 'completed', conclusion: 'failure' }] }, /CI er rød etter rebasen/],
       ['CI is still running', { checkRuns: [{ name: 'build', status: 'in_progress', conclusion: null }] }, /venter på at CI blir ferdig/],
+      ['a status is pending', { combinedStatus: { total_count: 1, state: 'pending' } }, /venter på at CI blir ferdig/],
       ['CI has not started', { checkRuns: [] }, /venter på at CI blir ferdig/],
       ['the rebase left a conflict', { mergeable: false, mergeable_state: 'dirty' }, /venter på at Dependabot løser konflikten/],
     ]
@@ -1287,7 +1340,7 @@ describe('selectCopilotFixCandidate', () => {
       assert.equal(core.outputs.trigger, rebasedTrigger)
     })
 
-    it('keeps the lost fix for /copilot-fix after a new analysis failed', async () => {
+    it('keeps the lost fix for /dependenator after a new analysis failed', async () => {
       const pull = recreated(FIXED)
       pull.issueComments.push({ id: 78, user: { login: ACTIONS }, body: `<!-- copilot-fix-uten-analyse 600 -->\nFeilet.\n\n<!-- copilot-fix-head ${HEAD} -->` })
       const scheduled = await select([pull])
@@ -1296,9 +1349,9 @@ describe('selectCopilotFixCandidate', () => {
       assert.equal(core.outputs.previous_fix, `${OLDER}...${FIXED}`)
     })
 
-    it('passes the lost fix along with /copilot-fix', async () => {
+    it('passes the lost fix along with /dependenator', async () => {
       const { core } = await select([recreated(FIXED)], { instruction: 'Gjør rettelsen på nytt' })
-      assert.equal(core.outputs.trigger, 'et teammedlem ba om det med /copilot-fix')
+      assert.equal(core.outputs.trigger, 'et teammedlem ba om det med /dependenator')
       assert.equal(core.outputs.previous_fix, `${OLDER}...${FIXED}`)
     })
   })
@@ -1323,7 +1376,8 @@ describe('selectCopilotFixCandidate', () => {
         body: ['### Analyse', ...(handoff ? [`<!-- dependency-validation 500 ${handoff} ready -->`] : []), `<!-- copilot-fix-head ${HEAD} -->`].join('\n'),
       }
       const commits = [...pull.commits, ...(human ? [human] : []), agentFix]
-      return { ...pull, head: { ...pull.head, sha: FIX }, commits, issueComments: [analysis] }
+      const activities = [{ ...pull.activities[0], activity_type: 'push', after: FIX, actor: { login: ACTIONS } }]
+      return { ...pull, head: { ...pull.head, sha: FIX }, activities, commits, issueComments: [analysis] }
     }
     const written = (writes) => writes.comments.map((comment) => comment.body)
 
@@ -1350,11 +1404,9 @@ describe('selectCopilotFixCandidate', () => {
       assert.deepEqual(result.pauses, [3000, 3000])
     })
 
-    it('treats an empty commit from a person as no change', async () => {
-      plansReset(await select([conflicted({ human: humanCommit([]) })], { requested: '' }))
-    })
-
     const kept = [
+      ['would discard an empty commit', conflicted({ human: humanCommit([]) }), /endringer fra et menneske/],
+      ['cannot confirm the last pusher', { ...conflicted(), activities: [] }, /Kan ikke bekrefte historikken/],
       ['would discard changes from a person', conflicted({ human: humanCommit([{ filename: 'src/a.ts' }]) }), /endringer fra et menneske/],
       ['cannot find the fix again, as in the manual modes', conflicted({ handoff: null }), /kan ikke finne Copilot-rettelsen/],
       ['validated another head than the current one', conflicted({ handoff: HEAD }), /kan ikke finne Copilot-rettelsen/],
@@ -1367,6 +1419,9 @@ describe('selectCopilotFixCandidate', () => {
         assert.ok(writes.comments[0].body.startsWith(`<!-- copilot-fix-refresh ${FIX} -->\n`))
         assert.match(writes.comments[0].body, reason)
         assert.match(writes.comments[0].body, /Løs konflikten/)
+        if (pull.commits.some((commit) => commit.author.login === 'maintainer')) {
+          assert.doesNotMatch(writes.comments[0].body, /@dependabot recreate/)
+        }
         const again = await select([pull], { requested: '' })
         assert.deepEqual(again.writes.comments, [])
       })
@@ -1455,6 +1510,8 @@ describe('selectCopilotFixCandidate', () => {
 
     const unchanged = [
       ['the checks passed in the last validation', validated('bestått')],
+      ['a workflow is still red', validated('feilet', { workflowRuns: [{ status: 'completed', conclusion: 'failure' }] })],
+      ['a commit status is still red', validated('feilet', { combinedStatus: { total_count: 1, state: 'failure' } })],
       ['a check is still running', validated('feilet', { checkRuns: [{ name: 'build', status: 'in_progress', conclusion: null }] })],
       ['a check is still red', validated('feilet', { checkRuns: [{ name: 'build', status: 'completed', conclusion: 'failure', completed_at: '2026-12-14T08:00:00Z' }] })],
       ['a validation has started since CI turned green', validated('feilet', { validationRuns: [validationRun('2026-12-14T08:00:00.000Z')] })],
@@ -1467,8 +1524,8 @@ describe('selectCopilotFixCandidate', () => {
     }
   })
 
-  describe('with an instruction from /copilot-fix', () => {
-    const instructionTrigger = 'et teammedlem ba om det med /copilot-fix'
+  describe('with an instruction from /dependenator', () => {
+    const instructionTrigger = 'et teammedlem ba om det med /dependenator'
     const handled = () =>
       major({
         draft: true,
@@ -1478,10 +1535,11 @@ describe('selectCopilotFixCandidate', () => {
     const comment = (body, login = 'maintainer', number = 1, isPullRequest = true, action = 'created') => ({
       repo: { owner: 'navikt', repo: 'app' },
       eventName: 'issue_comment',
+      actor: login,
       payload: {
         action,
         issue: { number, ...(isPullRequest ? { pull_request: {} } : {}) },
-        comment: { id: 99, body, user: { login } },
+        comment: { id: 99, body, user: { login, type: 'User' } },
       },
     })
 
@@ -1503,11 +1561,13 @@ describe('selectCopilotFixCandidate', () => {
     })
 
     const commentCases = [
-      ['a command from someone with write access', '/copilot-fix Fjern ubrukt import', 'maintainer', 'Fra @maintainer: Fjern ubrukt import'],
-      ['a command from an admin', '/copilot-fix', 'admin', 'Fra @admin: Analyser PR-en på nytt.'],
-      ['a command from someone without write access', '/copilot-fix Gjør noe', 'reader', null],
-      ['a comment without the command', 'Bra jobba /copilot-fix', 'maintainer', null],
-      ['a command for another bot', '/copilot-fixer Gjør noe', 'maintainer', null],
+      ['a command from someone with write access', '/dependenator Fjern ubrukt import', 'maintainer', 'Fra @maintainer: Fjern ubrukt import'],
+      ['a command from an admin', '/dependenator', 'admin', 'Fra @admin: Analyser PR-en på nytt.'],
+      ['a command from someone without write access', '/dependenator Gjør noe', 'reader', null],
+      ['a comment without the command', 'Bra jobba /dependenator', 'maintainer', null],
+      ['a command with a similar name', '/dependenator-extra Gjør noe', 'maintainer', null],
+      ['the previous command', '/copilot-fix Gjør noe', 'maintainer', null],
+      ['a multiline instruction', '/dependenator\nFjern importen.\nOppdater testen.', 'maintainer', 'Fra @maintainer: Fjern importen.\nOppdater testen.'],
     ]
     for (const [name, body, login, instruction] of commentCases) {
       it(`${instruction ? 'starts the workflow for' : 'ignores'} ${name}`, async () => {
@@ -1531,33 +1591,42 @@ describe('selectCopilotFixCandidate', () => {
     }
 
     it('limits the whole instruction to 4000 characters', async () => {
-      const { writes } = await select([handled()], { requested: '', context: comment(`/copilot-fix ${'x'.repeat(5000)}`) })
+      const { writes } = await select([handled()], { requested: '', context: comment(`/dependenator ${'x'.repeat(5000)}`) })
       assert.equal(writes.dispatches[0].inputs.instruction.length, 4000)
       assert.ok(writes.dispatches[0].inputs.instruction.startsWith('Fra @maintainer: x'))
     })
 
     it('does not log who wrote the command', async () => {
-      const { core } = await select([handled()], { requested: '', context: comment('/copilot-fix Gjør noe', 'reader') })
+      const { core } = await select([handled()], { requested: '', context: comment('/dependenator Gjør noe', 'reader') })
       assert.doesNotMatch(core.logs.join('\n'), /reader/)
+    })
+
+    it('only accepts new commands from the same human actor', async () => {
+      const bot = comment('/dependenator')
+      bot.payload.comment.user.type = 'Bot'
+      for (const context of [bot, { ...comment('/dependenator'), actor: 'other' }]) {
+        const { writes } = await select([handled()], { requested: '', context })
+        assert.deepEqual(writes.dispatches, [])
+      }
     })
 
     it('ignores an edited command', async () => {
       const { writes } = await select([handled()], {
         requested: '',
-        context: comment('/copilot-fix Gjør noe', 'maintainer', 1, true, 'edited'),
+        context: comment('/dependenator Gjør noe', 'maintainer', 1, true, 'edited'),
       })
       assert.deepEqual(writes.dispatches, [])
     })
 
     it('ignores a command on an issue', async () => {
-      const { writes } = await select([handled()], { requested: '', context: comment('/copilot-fix Gjør noe', 'maintainer', 1, false) })
+      const { writes } = await select([handled()], { requested: '', context: comment('/dependenator Gjør noe', 'maintainer', 1, false) })
       assert.deepEqual(writes.dispatches, [])
     })
 
     it('ignores a command on a PR that is not from Dependabot', async () => {
       const { writes } = await select([major({ user: { login: 'someone' } })], {
         requested: '',
-        context: comment('/copilot-fix Gjør noe'),
+        context: comment('/dependenator Gjør noe'),
       })
       assert.deepEqual(writes.dispatches, [])
     })

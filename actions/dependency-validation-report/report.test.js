@@ -6,7 +6,7 @@ const sha = 'a'.repeat(40)
 const other = 'b'.repeat(40)
 const repo = 'navikt/test'
 const issueUrl = 'https://api.github.com/repos/navikt/test/issues/17'
-const metadata = { repository: repo, repo_id: '23', run_id: '100', run_attempt: '1', aw_workflow_id: 'dependabot-copilot-fix', publishing_job: { key: 'safe_outputs', check_run_id: '42' } }
+const metadata = { version: 1, repository: repo, repo_id: '23', run_id: '100', run_attempt: '1', aw_workflow_id: 'dependabot-copilot-fix', publishing_job: { key: 'safe_outputs', check_run_id: '42' } }
 
 function fixture({ verdict = 'ready', initial = sha, draft = true, head = sha } = {}) {
   const env = { PR_NUMBER: '17', EXPECTED_HEAD: sha, ANALYSIS_RUN: '100', COMMENT_ID: '22', GITHUB_RUN_ATTEMPT: '1',
@@ -14,14 +14,20 @@ function fixture({ verdict = 'ready', initial = sha, draft = true, head = sha } 
     SCAN_RESULT: 'success', CHECKS_RESULT: 'success', SMOKE_RESULT: 'success', DEPLOY_RESULT: 'skipped' }
   const context = { eventName: 'workflow_dispatch', ref: 'refs/heads/main', repo: { owner: 'navikt', repo: 'test' },
     runId: 102, serverUrl: 'https://github.com', payload: { repository: { full_name: repo, default_branch: 'main', id: 23 } } }
-  const pull = { state: 'open', user: { login: 'dependabot[bot]' }, issue_url: issueUrl, draft, node_id: 'PR123',
+  const pull = { state: 'open', user: { login: 'dependabot[bot]' }, issue_url: issueUrl, draft, mergeable: true, node_id: 'PR123',
     head: { repo: { full_name: repo }, ref: 'dependabot/npm/date-fns', sha: head }, base: { repo: { full_name: repo }, ref: 'main' } }
-  const comment = { issue_url: issueUrl, user: { login: 'github-actions[bot]', id: 41898282 },
-    body: ['Vurderingen av migreringen.', `<!-- gh-aw-execution: ${JSON.stringify(metadata)} -->`,
+  const comment = { id: 22, created_at: '2026-12-16T04:02:01Z', performed_via_github_app: { id: 15368 }, issue_url: issueUrl, user: { login: 'github-actions[bot]', id: 41898282 },
+    body: ['Vurderingen av migreringen.', verdict === 'ready' ? '**Vurdering:** Klar for review etter grønn validering.' : '**Vurdering:** Trenger manuell oppfølging.', `<!-- gh-aw-execution: ${JSON.stringify(metadata)} -->`,
       `<!-- dependency-validation 100 ${sha} ${verdict} -->`, '<!-- dependency-validation-pending -->\nAvventer validering.\n<!-- /dependency-validation-pending -->', `<!-- copilot-fix-head ${initial} -->`].join('\n\n') }
-  const analysisRun = { event: 'workflow_dispatch', path: '.github/workflows/dependabot-copilot-fix.lock.yml', head_branch: 'main', head_repository: { id: 23 } }
+  const analysisRun = { id: 100, head_sha: other, event: 'workflow_dispatch', path: '.github/workflows/dependabot-copilot-fix.lock.yml', head_branch: 'main', head_repository: { id: 23 } }
   const writes = []
-  const github = { paginate: async () => [], rest: {
+  const job = { id: 42, run_id: 100, run_attempt: 1, head_sha: other, name: 'safe_outputs',
+    status: 'completed', conclusion: 'success', started_at: '2026-12-16T04:02:00Z', completed_at: '2026-12-16T04:02:04Z' }
+  const github = { paginate: async () => [], request: async (route, args) => {
+    assert.equal(route, 'GET /repos/{owner}/{repo}/actions/jobs/{job_id}')
+    assert.deepEqual(args, { ...context.repo, job_id: 42 })
+    return { data: job }
+  }, rest: {
     pulls: { get: async () => ({ data: structuredClone(pull) }) },
     actions: { getWorkflowRun: async () => ({ data: analysisRun }), listWorkflowRunsForRepo: async () => ({ data: { workflow_runs: [] } }) },
     issues: { getComment: async () => ({ data: structuredClone(comment) }),
@@ -29,7 +35,7 @@ function fixture({ verdict = 'ready', initial = sha, draft = true, head = sha } 
   }, graphql: async mutation => {
     pull.draft = mutation.includes('convertPullRequestToDraft'); writes.push(pull.draft ? 'draft' : 'ready')
   } }
-  return { env, context, pull, comment, analysisRun, writes, github, invoke: () => report({ github, context, env, info: () => {} }) }
+  return { env, context, pull, comment, analysisRun, job, writes, github, invoke: () => report({ github, context, env, info: () => {} }) }
 }
 
 test('a no-change assessment names the validated commit, preserves the analysis and becomes ready once', async () => {
@@ -93,6 +99,37 @@ test('a head that moved during ready transition is returned to draft', async () 
   assert.deepEqual(f.writes, ['comment', 'ready', 'draft'])
 })
 
+test('the comment must be published by this run’s verified safe_outputs job', async () => {
+  for (const mutate of [
+    f => { f.comment.performed_via_github_app = null },
+    f => { f.comment.created_at = '2026-12-16T04:02:05Z' },
+    f => { f.comment.body = f.comment.body.replace('Klar for review', 'Manuell') },
+    f => { f.analysisRun.id++ },
+    f => { f.job.run_id++ },
+    f => { f.job.run_attempt++ },
+    f => { f.job.head_sha = sha },
+    f => { f.job.name = 'another_job' },
+    f => { f.job.conclusion = 'failure' },
+  ]) {
+    const f = fixture()
+    mutate(f)
+    await assert.rejects(f.invoke)
+    assert.deepEqual(f.writes, [])
+  }
+})
+
+test('edits during reporting and a changed head after the comment stop promotion', async () => {
+  const edited = fixture()
+  edited.github.paginate = async () => { edited.comment.body += 'edited'; return [] }
+  await edited.invoke()
+  assert.deepEqual(edited.writes, [])
+  const moved = fixture()
+  const update = moved.github.rest.issues.updateComment
+  moved.github.rest.issues.updateComment = async args => { await update(args); moved.pull.head.sha = other }
+  await moved.invoke()
+  assert.deepEqual(moved.writes, ['comment'])
+})
+
 test('a PR with a merge conflict stays draft after a successful validation', async () => {
   const f = fixture()
   f.pull.mergeable = false
@@ -121,51 +158,33 @@ test('a repo with no configured runtime smoke reports it explicitly', () => {
 test('a newer authenticated assessment on the same commit takes precedence', async () => {
   const f = fixture()
   const next = structuredClone(f.comment)
+  next.id++
   next.body = next.body.replace('"run_id":"100"', '"run_id":"101"').replace('validation 100 ', 'validation 101 ').replace(' ready -->', ' manual -->')
   f.github.paginate = async () => [next]
   await f.invoke()
   assert.deepEqual(f.writes, [])
 })
 
-// A push with GITHUB_TOKEN leaves PR CI waiting for approval.
-function waitingCi(f, { rules = [{ type: 'merge_queue' }], checks = [] } = {}) {
-  const created = []
-  f.github.rest.actions.listWorkflowRunsForRepo = async ({ head_sha, status }) =>
-    ({ data: { workflow_runs: head_sha === sha && status === 'action_required' ? [{ event: 'pull_request' }] : [] } })
-  f.github.rest.repos = { getBranchRules: async () => ({ data: [...rules, { type: 'required_status_checks', parameters: { required_status_checks: [
-    { context: 'jar-app / Merge gate', integration_id: 15368 }, { context: 'Test and lint' }, { context: 'Sonar', integration_id: 9 }] } }] }) }
-  f.github.rest.checks = { listForRef() {}, create: async (check) => { created.push(check); f.writes.push('check') } }
-  f.github.paginate = async method => method === f.github.rest.checks.listForRef ? checks : []
-  return created
-}
-
-test('a ready PR whose CI awaits approval gets the missing required Actions checks from the merge queue rule', async () => {
+test('PR CI waiting for approval is reported without synthesizing successful checks', async () => {
   const f = fixture({ initial: other })
-  const created = waitingCi(f, { checks: [{ name: 'Test and lint' }] })
-  await f.invoke()
-  assert.deepEqual(f.writes, ['check', 'comment', 'ready'])
-  assert.deepEqual(created.map(({ name, head_sha, conclusion }) => ({ name, head_sha, conclusion })),
-    [{ name: 'jar-app / Merge gate', head_sha: sha, conclusion: 'success' }])
-  assert.match(f.comment.body, /Vanlig CI på PR-en venter på godkjenning/)
-  assert.match(f.comment.body, /merge-køen kjører full CI/)
-})
-
-test('without permission to create checks the PR becomes ready without them, as before', async () => {
-  const f = fixture({ initial: other })
-  waitingCi(f)
-  f.github.rest.checks.create = async () => { throw Object.assign(new Error('Resource not accessible by integration'), { status: 403 }) }
+  f.github.rest.actions.listWorkflowRunsForRepo = async ({ head_sha, status }) => {
+    assert.equal(head_sha, sha)
+    assert.equal(status, 'action_required')
+    return { data: { workflow_runs: [{ event: 'pull_request' }] } }
+  }
   await f.invoke()
   assert.deepEqual(f.writes, ['comment', 'ready'])
-  assert.ok(!f.comment.body.includes('venter på godkjenning'))
+  assert.match(f.comment.body, /venter på godkjenning/)
+  assert.match(f.comment.body, /erstatter ingen/)
 })
 
-test('no required check is set green without a merge queue, for a PR that stays draft or after a newer report', async () => {
-  for (const [rules, verdict, newer] of [[[], 'ready', false], [undefined, 'manual', false], [undefined, 'ready', true]]) {
-    const f = fixture({ initial: other, verdict })
-    waitingCi(f, { rules })
-    if (newer) f.comment.body = updateBody(f.comment.body, 'nyere', '103', '1')
+test('an unknown merge status and a late conflict cannot promote the PR', async () => {
+  for (const dirtyAt of [2, 3, Infinity]) {
+    const f = fixture()
+    let reads = 0
+    f.github.rest.pulls.get = async () => ({ data: { ...f.pull, mergeable: ++reads >= dirtyAt ? false : dirtyAt === Infinity ? null : true } })
     await f.invoke()
-    assert.ok(!f.writes.includes('check'))
-    assert.ok(!f.comment.body.includes('venter på godkjenning'))
+    assert.deepEqual(f.writes, ['comment'])
+    assert.match(f.comment.body, /har konflikt|ikke bekreftet/)
   }
 })

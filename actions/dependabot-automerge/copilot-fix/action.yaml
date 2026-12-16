@@ -1,10 +1,9 @@
-name: "Dependabot Copilot-fix selector"
+name: "Dependenator selector"
 description: >-
-  Selects a Dependabot pull request for the agentic workflow
-  dependabot-copilot-fix before it spends AI credits. A PR qualifies when CI is
-  red on its head, or when the automerge policy leaves the update for a human.
-  On a comment that starts with /copilot-fix from someone with write access,
-  starts the workflow with the rest of the comment as an instruction.
+  Selects a Dependabot pull request before Dependenator spends AI credits.
+  A PR qualifies when CI is red on its head or when the automerge policy
+  leaves the update for a human. A team member with write access can start
+  the workflow with /dependenator followed by an optional instruction.
   Uses only the job token. Never checks out or runs code from a pull request.
   See docs/dependabot-copilot-fix.md.
 
@@ -17,7 +16,7 @@ inputs:
     default: ""
   instruction:
     description: >-
-      Extra instruction from a team member, set by /copilot-fix. A PR with an
+      Extra instruction from a team member, set by /dependenator. A PR with an
       instruction qualifies even when the agent has handled it before.
     required: false
     default: ""
@@ -97,17 +96,22 @@ runs:
             defaultBranch: process.env.DEFAULT_BRANCH,
             workflowFile: process.env.WORKFLOW_FILE,
           })
+    - name: Collect the package checks and the validator's registry scripts
+      id: collect
+      if: github.event_name == 'workflow_dispatch' && steps.select.outputs.pr_number != '' && steps.source.outputs.sha != ''
+      shell: bash
+      run: |
+        set -euo pipefail
+        dir=$(mktemp -d "$RUNNER_TEMP/package-checks.XXXXXX")
+        cp "$GITHUB_ACTION_PATH"/{manifests.js,package-json.js,lockfile.sh,check-pnpm-config.rb,node-version.js} "$dir/"
+        cp "$GITHUB_ACTION_PATH"/../../../.github/scripts/dependency-validation/{install-pnpm.sh,prefetch-pnpm.sh,registry-packages.rb,frozen-pnpm.cjs} "$dir/"
+        echo "dir=$dir" >> "$GITHUB_OUTPUT"
     - name: Share the pinned package checks with the selected run
       id: tools
-      if: github.event_name == 'workflow_dispatch' && steps.select.outputs.pr_number != '' && steps.source.outputs.sha != ''
+      if: steps.collect.outputs.dir != ''
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: package-checks-${{ github.run_attempt }}
-        path: |
-          ${{ github.action_path }}/manifests.js
-          ${{ github.action_path }}/package-json.js
-          ${{ github.action_path }}/lockfile.sh
-          ${{ github.action_path }}/check-pnpm-config.rb
-          ${{ github.action_path }}/node-version.js
+        path: ${{ steps.collect.outputs.dir }}
         if-no-files-found: error
         retention-days: 7

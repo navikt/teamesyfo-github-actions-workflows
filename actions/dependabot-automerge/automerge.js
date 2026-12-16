@@ -3,17 +3,11 @@
 const DEPENDABOT_LOGIN = 'dependabot[bot]'
 const AUTOMERGEABLE_UPDATE_TYPES = new Set(['version-update:semver-patch', 'version-update:semver-minor'])
 const COMMIT_SHA = /^[0-9a-f]{40}$/
-const SELF_REPOSITORY = 'navikt/teamesyfo-github-actions-workflows'
+// Neither side of a migration may approve a change to the code that uses the App key.
+const WORKFLOW_REPOSITORIES = ['navikt/teamesyfo-github-actions-workflows', 'navikt/dependenator']
 // GitHub lists at most this many files of a pull request.
 const MAX_LISTED_FILES = 3000
-const FAILING_CONCLUSIONS = new Set([
-  'failure',
-  'cancelled',
-  'timed_out',
-  'action_required',
-  'startup_failure',
-  'stale',
-])
+const GREEN_CONCLUSIONS = new Set(['success', 'neutral', 'skipped'])
 const OSLO_DATE = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Europe/Oslo',
   year: 'numeric',
@@ -73,7 +67,7 @@ function parseUpdatedDependencies(message) {
 
 function isSelf(name) {
   const lowerName = name.toLowerCase()
-  return lowerName === SELF_REPOSITORY || lowerName.startsWith(`${SELF_REPOSITORY}/`)
+  return WORKFLOW_REPOSITORIES.some((repo) => lowerName === repo || lowerName.startsWith(`${repo}/`))
 }
 
 // The one rule for every ecosystem, shared by the merge and the review steps:
@@ -87,6 +81,10 @@ function classifyUpdate(dependencies, ecosystem) {
   if (!dependencies?.length) {
     return { automerge: false, reason: 'the commit has no Dependabot metadata' }
   }
+  // An individual action pin in a compiled workflow can drift from its
+  // source and action lock. Even a patch must be recompiled and reviewed.
+  if (ecosystem === 'unconfirmed_files') return { automerge: false, reason: 'the file list does not confirm the update' }
+  if (ecosystem === 'compiled_workflow') return { automerge: false, reason: 'a generated workflow requires review' }
   const self = dependencies.find((dependency) => isSelf(dependency.name))
   if (self) return { automerge: false, reason: `${self.name} is from the repository that holds this workflow` }
   const isActionCommitUpdate = (dependency) =>
@@ -103,17 +101,18 @@ function classifyUpdate(dependencies, ecosystem) {
   return { automerge: true, reason: 'all updates are patch, minor or GitHub Actions commit updates' }
 }
 
-// Dependabot names its branches dependabot/<ecosystem>/... by default, but a
-// repository can configure the name. GitHub Actions is the only ecosystem with
-// its own rule, so it counts only when every changed file is a workflow or an
-// action manifest. Otherwise the ecosystem is unknown.
+// Check both names of a rename, regardless of the branch naming convention.
+// A partial diff or mixed Actions update cannot establish which code will run.
 async function dependabotEcosystem({ github, owner, repo, pull_number }, pull) {
   const ecosystem = pull.head.ref.split('/')[1]
-  if (ecosystem !== 'github_actions') return ecosystem
   const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number, per_page: 100 })
+  if (!files.length || files.length >= MAX_LISTED_FILES ||
+      (pull.changed_files !== undefined && pull.changed_files !== files.length)) return 'unconfirmed_files'
   const paths = files.flatMap((file) => [file.filename, file.previous_filename ?? file.filename])
-  const onlyActionFiles = files.length > 0 && files.length < MAX_LISTED_FILES && paths.every(isActionFile)
-  return onlyActionFiles ? ecosystem : null
+  if (paths.some((path) => !path || typeof path !== 'string')) return 'unconfirmed_files'
+  if (paths.some((path) => /^\.github\/workflows\/[^/]+\.lock\.ya?ml$/.test(path))) return 'compiled_workflow'
+  if (ecosystem === 'github_actions') return paths.every(isActionFile) ? ecosystem : 'unconfirmed_files'
+  return paths.some(isActionFile) ? 'unconfirmed_files' : ecosystem
 }
 
 function isActionFile(path) {
@@ -149,10 +148,10 @@ function withoutReplacedCancellations(workflowRuns) {
 
 function summarizeChecks({ checkRuns, combinedStatus, workflowRuns: allWorkflowRuns }) {
   const workflowRuns = withoutReplacedCancellations(allWorkflowRuns)
-  const failedRun = checkRuns.find((run) => run.status === 'completed' && FAILING_CONCLUSIONS.has(run.conclusion))
+  const failedRun = checkRuns.find((run) => run.status === 'completed' && !GREEN_CONCLUSIONS.has(run.conclusion))
   if (failedRun) return { state: 'blocked', reason: `check "${failedRun.name}" concluded ${failedRun.conclusion}` }
   const failedWorkflow = workflowRuns.find(
-    (run) => run.status === 'completed' && FAILING_CONCLUSIONS.has(run.conclusion),
+    (run) => run.status === 'completed' && !GREEN_CONCLUSIONS.has(run.conclusion),
   )
   if (failedWorkflow) {
     return { state: 'blocked', reason: `workflow "${failedWorkflow.name}" concluded ${failedWorkflow.conclusion}` }
@@ -176,6 +175,9 @@ function summarizeChecks({ checkRuns, combinedStatus, workflowRuns: allWorkflowR
 }
 
 const PASSING_REQUIRED_RESULTS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED'])
+// Match AppSec's event policy. A manual or scheduled run with the same name
+// does not prove that PR checks ran. Other Apps have no Actions workflow run.
+const REQUIRED_EVENTS = new Set(['push', 'pull_request', 'pull_request_review', 'pull_request_target', 'deployment', 'deployment_status'])
 
 // The repository decides which checks are required. A required check that has
 // not started yet is missing from the list, so GitHub still enforces it when
@@ -186,12 +188,24 @@ function summarizeRequiredChecks({ headSha, commit }) {
   if (contexts?.pageInfo?.hasNextPage) return { state: 'blocked', reason: 'the head commit has more than 100 checks' }
   const required = (contexts?.nodes ?? []).filter((node) => node.isRequired === true)
   if (required.length === 0) return { state: 'blocked', reason: 'no required check has reported' }
+  let succeeded = false
   for (const node of required) {
+    if (node.__typename === 'CheckRun') {
+      const suite = node.checkSuite
+      const slug = suite?.app?.slug
+      if (!slug || (slug === 'github-actions' && !REQUIRED_EVENTS.has(suite.workflowRun?.event))) {
+        return { state: 'blocked', reason: 'required check has no eligible source' }
+      }
+    } else if (node.__typename !== 'StatusContext') {
+      return { state: 'blocked', reason: 'unknown required check type' }
+    }
     const result = node.__typename === 'CheckRun' && node.status === 'COMPLETED' ? node.conclusion : (node.state ?? node.status)
+    if (result === 'SUCCESS') succeeded = true
     if (!PASSING_REQUIRED_RESULTS.has(result)) {
       return { state: 'blocked', reason: `required check "${node.name ?? node.context}" is ${String(result).toLowerCase()}` }
     }
   }
+  if (!succeeded) return { state: 'blocked', reason: 'no required check has succeeded' }
   return { state: 'success', reason: 'all required checks passed' }
 }
 
@@ -223,7 +237,7 @@ function hasChangesRequested(reviews) {
 }
 
 function isAppApproval(review) {
-  return review.user?.login === APPROVER_LOGIN && review.state === 'APPROVED'
+  return review?.user?.login === APPROVER_LOGIN && review.state === 'APPROVED'
 }
 
 function isDependabotPullRequest(pull) {
@@ -281,7 +295,8 @@ async function checkMergeGates({ api, core, expectedHeadSha, windowOpen = true }
   }
   if (!targetsDefaultBranch(pull)) return blocked('the PR does not target the default branch')
   if (!windowOpen) return blocked('the merge window is closed')
-  if (pull.draft) return blocked('the PR is a draft')
+  if (pull.draft !== false) return blocked('the PR is a draft')
+  if (pull.auto_merge) return blocked('GitHub auto-merge is already enabled')
   const headSha = pull.head.sha
   if (expectedHeadSha !== undefined && headSha !== expectedHeadSha) return blocked('the head commit changed')
   if (hasChangesRequested(reviews)) return blocked('a reviewer has requested changes')
@@ -297,19 +312,26 @@ async function checkMergeGates({ api, core, expectedHeadSha, windowOpen = true }
   const checks = summarizeChecks(await readChecks({ api, headSha }))
   if (checks.state !== 'success') return blocked(checks.reason)
   const state = await readQueueAndRequiredChecks({ api })
-  if (!state.isMergeQueueEnabled) return blocked(NO_MERGE_QUEUE)
-  if (state.isInMergeQueue) return blocked('the PR is already in the merge queue')
+  if (state.isMergeQueueEnabled !== true) return blocked(NO_MERGE_QUEUE)
+  if (state.isInMergeQueue !== false) return blocked('the PR is already in the merge queue')
   const removal = queueRemovalProblem({ headSha, timelineItems: state.timelineItems })
-  if (removal) return blocked(removal)
+  if (removal) {
+    for (const review of reviews) {
+      if (isAppApproval(review) && review.commit_id === headSha) {
+        await dismissApproval({ api, core, reviewId: review.id, message: 'The merge queue entry could not be retained.' })
+      }
+    }
+    return blocked(removal)
+  }
   const required = summarizeRequiredChecks({ headSha, commit: state.commits.nodes[0]?.commit })
   if (required.state !== 'success') return blocked(required.reason)
-  if (!(await dependabotSetHead(api, pull.head))) {
+  if (!(await confirmedPush(api, pull.head, DEPENDABOT_LOGIN))) {
     return blocked('the latest branch activity does not confirm that Dependabot set the PR head')
   }
   return { ok: true, headSha, reason: `${checks.reason} and ${required.reason}`, reviews }
 }
 
-async function dependabotSetHead({ github, owner, repo }, head) {
+async function confirmedPush({ github, owner, repo }, head, expectedActor) {
   const ref = `refs/heads/${head.ref}`
   // Filtering by actor or event type could hide a more recent change to the ref.
   const { data } = await github.rest.repos.listActivities({ owner, repo, ref, direction: 'desc', per_page: 1 })
@@ -317,7 +339,7 @@ async function dependabotSetHead({ github, owner, repo }, head) {
   return (
     latest?.ref === ref &&
     latest.after === head.sha &&
-    latest.actor?.login === DEPENDABOT_LOGIN &&
+    latest.actor?.login === expectedActor &&
     HEAD_UPDATES.has(latest.activity_type)
   )
 }
@@ -368,10 +390,8 @@ function queueRemovalProblem({ headSha, timelineItems }) {
   return endSegment(headSha)
 }
 
-// Consumers do not dismiss stale approvals, so an App approval of an old commit
-// would still count when a human merges a newer one. An approval on a PR that no
-// longer targets the default branch is dismissed as well, because the workflow
-// does not follow that PR. Returns false when an approval remains.
+// Withdraw stale approvals even if repository settings also dismiss them.
+// Return false if GitHub still needs a person to revoke an approval.
 async function dismissStaleApprovals({ api, core, pull, approvals }) {
   let dismissedAll = true
   for (const review of approvals) {
@@ -383,6 +403,8 @@ async function dismissStaleApprovals({ api, core, pull, approvals }) {
 
 function staleApprovalMessage({ pull, review }) {
   if (!targetsDefaultBranch(pull)) return 'The PR no longer targets the default branch.'
+  if (pull.draft) return 'The approved PR is now a draft.'
+  if (pull.auto_merge) return 'Automatic merge was enabled outside this workflow.'
   if (review.commit_id !== pull.head.sha) return 'The approved commit is no longer the head.'
   return null
 }
@@ -394,6 +416,7 @@ async function dismissApproval({ api, core, reviewId, message }) {
     return true
   } catch (error) {
     core.warning(`PR #${pull_number}: could not dismiss approval ${reviewId}: ${error.message}`)
+    core.setFailed('An App approval could not be withdrawn. Review PR #' + pull_number + ' before merging.')
     return false
   }
 }
@@ -445,7 +468,10 @@ const QUEUE_AND_REQUIRED_CHECKS_QUERY = `
                   pageInfo { hasNextPage }
                   nodes {
                     __typename
-                    ... on CheckRun { name status conclusion isRequired(pullRequestNumber: $number) }
+                    ... on CheckRun {
+                      name status conclusion isRequired(pullRequestNumber: $number)
+                      checkSuite { app { slug } workflowRun { event } }
+                    }
                     ... on StatusContext { context state isRequired(pullRequestNumber: $number) }
                   }
                 }
@@ -465,6 +491,8 @@ const PULL_REQUEST_QUERY = `
         id
         state
         isDraft
+        reviewDecision
+        autoMergeRequest { enabledAt }
         headRefOid
         baseRefName
         isInMergeQueue
@@ -483,8 +511,8 @@ const ENQUEUE_MUTATION = `
 
 // Approves and merges only the exact commit that findMergeCandidates selected,
 // after a fresh check of every gate. github is GITHUB_TOKEN; appGithub is the
-// App, whose approval counts as the required review. Errors become warnings
-// without a fallback, so a pull request that fails waits for the next run.
+// App, whose approval counts as the required review. A failed or uncertain
+// review change needs human attention. Other failures wait for the next run.
 async function approveAndMerge({ github, appGithub, appSlug, context, core, candidates, getTime = () => new Date(), nightly }) {
   if (`${appSlug}[bot]` !== APPROVER_LOGIN) {
     core.setFailed(`The App token belongs to "${appSlug}", but the workflow expects ${APPROVER_LOGIN}.`)
@@ -518,15 +546,31 @@ async function approveAndMergePullRequest({ api, appGithub, core, headSha, windo
 
   const approvals = gates.reviews.filter((review) => isAppApproval(review) && review.commit_id === headSha)
   if (approvals.length === 0) {
-    const { data: approval } = await appGithub.rest.pulls.createReview({
-      owner,
-      repo,
-      pull_number,
-      event: 'APPROVE',
-      commit_id: headSha,
-      body: `Approved automatically for commit ${headSha}: an untouched Dependabot update that the policy allows, ${gates.reason}.`,
-    })
-    approvals.push(approval)
+    try {
+      const { data: approval } = await appGithub.rest.pulls.createReview({
+        owner,
+        repo,
+        pull_number,
+        event: 'APPROVE',
+        commit_id: headSha,
+        body: `Approved automatically for commit ${headSha}: an untouched Dependabot update that the policy allows, ${gates.reason}.`,
+      })
+      if (!isAppApproval(approval) || approval.commit_id !== headSha || !Number.isSafeInteger(approval.id)) {
+        throw new Error('GitHub did not confirm the App approval of the selected commit')
+      }
+      approvals.push(approval)
+    } catch (error) {
+      // A timeout can happen after GitHub saved the review. Reconcile by
+      // identity and SHA, and surface the uncertainty even if the read is empty.
+      core.setFailed('Approval failed for PR #' + pull_number + '. Verify the App review before merging.')
+      const reviews = await api.github.paginate(api.github.rest.pulls.listReviews, { owner, repo, pull_number, per_page: 100 })
+      for (const review of reviews) {
+        if (isAppApproval(review) && review.commit_id === headSha) {
+          await dismissApproval({ api, core, reviewId: review.id, message: 'The approval response could not be confirmed.' })
+        }
+      }
+      throw error
+    }
     core.info(`PR #${pull_number}: approved commit ${headSha}`)
   }
 
@@ -545,11 +589,14 @@ async function mergePullRequest({ github, core, owner, repo, number, headSha, wi
   const pull = repository.pullRequest
   const blocker =
     (pull.state !== 'OPEN' && 'the PR is not open') ||
-    (pull.isDraft && 'the PR is a draft') ||
+    (pull.isDraft !== false && 'the PR is a draft') ||
+    (pull.autoMergeRequest && 'GitHub auto-merge is already enabled') ||
+    (pull.reviewDecision === 'CHANGES_REQUESTED' && 'a reviewer has requested changes') ||
     (pull.headRefOid !== headSha && 'the head changed after approval') ||
     (pull.baseRefName !== repository.defaultBranchRef.name && 'the PR does not target the default branch')
   if (blocker) throw new Error(blocker)
-  if (!pull.isMergeQueueEnabled) throw new Error(NO_MERGE_QUEUE)
+  if (pull.isMergeQueueEnabled !== true) throw new Error(NO_MERGE_QUEUE)
+  if (typeof pull.isInMergeQueue !== 'boolean') throw new Error('GitHub did not confirm the queue state')
   if (pull.isInMergeQueue) {
     core.info(`PR #${number}: already in the merge queue`)
     return
@@ -562,7 +609,8 @@ async function mergePullRequest({ github, core, owner, repo, number, headSha, wi
 
   if (!windowOpen()) throw new Error('the merge window is closed')
   core.info(`PR #${number}: requesting merge queue entry for commit ${headSha} as ${APPROVER_LOGIN}`)
-  await github.graphql(ENQUEUE_MUTATION, { pullRequestId: pull.id, expectedHeadOid: headSha })
+  const result = await github.graphql(ENQUEUE_MUTATION, { pullRequestId: pull.id, expectedHeadOid: headSha })
+  if (!result?.enqueuePullRequest?.mergeQueueEntry) throw new Error('GitHub did not confirm the merge queue entry')
   core.info(`PR #${number}: added commit ${headSha} to the merge queue`)
 }
 
@@ -646,13 +694,13 @@ async function getCommitIfExists({ github, owner, repo }, ref) {
   }
 }
 
-// The workflow copilot-fix uses the head ref in shell commands, so only
+// Dependenator uses the head ref in shell commands, so only
 // characters that Dependabot uses in branch names are allowed.
 const DEPENDABOT_BRANCH = /^dependabot\/[A-Za-z0-9._/@+-]+$/
 const COPILOT_FIX_LABEL = 'copilot-fix'
 const RED_CI_CONCLUSIONS = new Set(['failure', 'timed_out', 'startup_failure'])
 
-// Runs before the workflow copilot-fix spends AI credits. With a PR number it
+// Runs before Dependenator spends AI credits. With a PR number it
 // checks that PR and sets the outputs that the agent uses. Without one it starts
 // the workflow for the oldest Dependabot PR that qualifies. A PR qualifies when
 // CI is red on its head, or when the automerge policy leaves the update for a
@@ -663,7 +711,7 @@ async function selectCopilotFixCandidate({ github, context, core, requested, ins
     await startCopilotFixFromCommand({ github, context, core, defaultBranch, workflowFile })
     return
   }
-  if (requested && !/^[0-9]+$/.test(requested)) {
+  if (requested && (!/^[1-9][0-9]*$/.test(requested) || !Number.isSafeInteger(Number(requested)))) {
     core.setFailed('pr-number must be a number')
     return
   }
@@ -678,7 +726,7 @@ async function selectCopilotFixCandidate({ github, context, core, requested, ins
   for (const number of numbers) {
     const api = { github, owner, repo, pull_number: number }
     const { data: pull } = await github.rest.pulls.get({ owner, repo, pull_number: number })
-    // A team member asked for this run with /copilot-fix, so the PR qualifies
+    // A team member asked for this run with /dependenator, so the PR qualifies
     // even when the agent has handled it before.
     const { reason, trigger, detail, reviewId, previousFix } = instruction
       ? await assessInstructedPullRequest({ api, pull, defaultBranch })
@@ -728,6 +776,9 @@ async function assessCopilotFixCandidate({ api, pull, defaultBranch, wait = paus
   // checks and reviews below judge a head commit that nobody has checked.
   const head = commits.find((commit) => commit.sha === pull.head.sha)
   if (!head) return { reason: `head-commiten ${pull.head.sha} er ikke blant commitene, PR-en endret seg under valget` }
+  if (!checkProvenance({ headSha: pull.head.sha, commits }).ok) {
+    return { reason: 'kan ikke bekrefte én verifisert Dependabot-commit' }
+  }
   let previousFix = null
   let rebased = false
   if (labelled) {
@@ -743,18 +794,21 @@ async function assessCopilotFixCandidate({ api, pull, defaultBranch, wait = paus
       if (current.mergeable_state === 'dirty') return { reason: 'venter på at Dependabot løser konflikten med standardbranchen' }
     }
   }
-  const checkRuns = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: pull.head.sha, per_page: 100 })
-  const redCi = checkRuns.some((run) => RED_CI_CONCLUSIONS.has(run.conclusion))
+  const checks = await readChecks({ api, headSha: pull.head.sha })
+  const redCi = hasFailedCi(checks)
   if (rebased) {
     // A red check after the rebase most likely fails as in the last
     // assessment, for example CodeQL before it supports a new Kotlin version.
-    if (checkRuns.length === 0 || checkRuns.some((run) => run.status !== 'completed')) return { reason: 'venter på at CI blir ferdig etter rebasen' }
     if (redCi) return { reason: 'CI er rød etter rebasen' }
+    if (summarizeChecks(checks).state !== 'success') return { reason: 'venter på at CI blir ferdig etter rebasen' }
   }
   const policy = classifyUpdate(parseUpdatedDependencies(head.commit.message), await dependabotEcosystem(api, pull))
   // v2 does not merge a draft, so a rebased draft needs a new assessment also
   // when the policy would let v2 merge it.
   if (!redCi && policy.automerge && !previousFix && !rebased) return { reason: `automerge v2 merger oppdateringen selv (${policy.reason})` }
+  if (!(await confirmedPush(api, pull.head, DEPENDABOT_LOGIN))) {
+    return { reason: 'kan ikke bekrefte at Dependabot satte siste commit' }
+  }
   const reviewIds = await findCopilotReviewsOfUpdate({ api, pull, head })
   // The trigger goes into the agent's prompt. It is a fixed text, because the
   // policy reason quotes the commit message, which is upstream data.
@@ -818,7 +872,7 @@ function validationHandoff(body) {
 // Called for a labelled PR whose commits are all from Dependabot. A fix on the
 // head that was sent to validation is then gone, for example after
 // @dependabot recreate. The fix is everything on top of the newest Dependabot
-// commit below that head, also when an earlier /copilot-fix analysed a head
+// commit below that head, also when an earlier /dependenator analysed a head
 // that already had a fix. A merge commit or a long history gives no fix, so a
 // change from the default branch is not passed on as the agent's fix.
 const LOST_FIX_DEPTH = 20
@@ -849,21 +903,24 @@ async function assessAnalysedPullRequest({ api, pull, head }) {
     // recommended review, for example after a conflict, or when CI was red on
     // the analysed head, for example because a CI tool did not yet support the
     // update. Other assessments stay as they are until the update changes.
-    if (pull.draft && (validationHandoff(analysis.body)?.verdict === 'ready' || (await hadRedCi(api, analysis.sha)))) return { rebased: true }
+    if (pull.draft && (validationHandoff(analysis.body)?.verdict === 'ready' || (hasFailedCi(await readChecks({ api, headSha: analysis.sha }))))) return { rebased: true }
     return { reason: 'har allerede etiketten copilot-fix, og Dependabot har ikke endret oppdateringen' }
   }
   return {}
 }
 
-async function hadRedCi({ github, owner, repo }, ref) {
-  const runs = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref, per_page: 100 })
-  return runs.some((run) => RED_CI_CONCLUSIONS.has(run.conclusion))
+// The selector and automerge inspect the same sources. A cancellation, a
+// pending approval or an absent required check is not a reason to spend credits.
+function hasFailedCi({ checkRuns, workflowRuns, combinedStatus }) {
+  const failed = (run) => run.status === 'completed' && RED_CI_CONCLUSIONS.has(run.conclusion)
+  return checkRuns.some(failed) || workflowRuns.some(failed) ||
+    (combinedStatus.total_count > 0 && ['failure', 'error'].includes(combinedStatus.state))
 }
 
 async function assessInstructedPullRequest({ api, pull, defaultBranch }) {
   const reason = copilotFixPullRequestProblem(pull, defaultBranch, { allowDraft: true })
   if (reason) return { reason }
-  const assessment = { trigger: 'et teammedlem ba om det med /copilot-fix', detail: 'instruks', reviewId: null }
+  const assessment = { trigger: 'et teammedlem ba om det med /dependenator', detail: 'instruks', reviewId: null }
   if (!hasCopilotFixLabel(pull)) return assessment
   const { github, owner, repo, pull_number } = api
   const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number, per_page: 100 })
@@ -874,7 +931,6 @@ async function assessInstructedPullRequest({ api, pull, defaultBranch }) {
 
 const RECREATE_COMMAND = '@dependabot recreate'
 const VALIDATION_WORKFLOW = 'dependency-validation.yaml'
-const GREEN_CONCLUSIONS = new Set(['success', 'neutral', 'skipped'])
 const MERGEABILITY_READS = 4
 const MERGEABILITY_PAUSE_MS = 3000
 
@@ -936,7 +992,7 @@ async function handleConflict({ api, core, pull, defaultBranch, now }) {
     await remindAfterReset({ api, core, pull, now, defaultBranch, conflict: true })
     return null
   }
-  const { target, blocker } = await resetTarget({ api, pull, commits })
+  const { target, blocker, manual } = await resetTarget({ api, pull, commits })
   if (target) {
     core.info(`PR #${pull_number} har konflikt. Setter den tilbake til Dependabots commit ${target}, så Dependabot kan løse konflikten.`)
     return { number: pull_number, ref: pull.head.ref, head: pull.head.sha, target }
@@ -954,7 +1010,9 @@ async function handleConflict({ api, core, pull, defaultBranch, now }) {
     marker,
     `PR-en har konflikt med \`${defaultBranch}\`. ${blocker}`,
     '',
-    `Løs konflikten, eller kommenter \`${RECREATE_COMMAND}\` og deretter \`/copilot-fix\` for en ny vurdering.`,
+    manual
+      ? 'Løs konflikten manuelt og ta vare på eksisterende commits før en ny vurdering med `/dependenator`.'
+      : `Løs konflikten, eller kommenter \`${RECREATE_COMMAND}\` og deretter \`/dependenator\` for en ny vurdering.`,
   ]
   await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body: body.join('\n') })
   core.info(`PR #${pull_number} har konflikt. Ba et menneske følge opp.`)
@@ -964,17 +1022,19 @@ async function handleConflict({ api, core, pull, defaultBranch, now }) {
 // The commit to reset to, or why a reset would lose something that the
 // selector cannot give back.
 async function resetTarget({ api, pull, commits }) {
-  const { github, owner, repo } = api
-  const others = commits.filter((commit) => ![DEPENDABOT_LOGIN, GITHUB_ACTIONS_LOGIN].includes(commit.author?.login))
-  for (const commit of others) {
-    const { data } = await github.rest.repos.getCommit({ owner, repo, ref: commit.sha })
-    if (data.files?.length !== 0) return { blocker: 'Den har endringer fra et menneske, som workflowen ikke kan legge inn igjen.' }
+  if (commits.some((commit) => ![DEPENDABOT_LOGIN, GITHUB_ACTIONS_LOGIN].includes(commit.author?.login))) {
+    return { manual: true, blocker: 'Den har endringer fra et menneske eller en annen bidragsyter.' }
   }
   const analysis = latestHandoff(await listAnalyses(api))
   const fix = validationHandoff(analysis?.body ?? '')?.head === pull.head.sha && (await lostFix(api, analysis))
   const target = fix && fix.split('...')[0]
   if (!target || !commits.some((commit) => commit.sha === target)) {
     return { blocker: 'Workflowen kan ikke finne Copilot-rettelsen igjen etter en ny PR fra Dependabot.' }
+  }
+  const updates = commits.filter((commit) => commit.author?.login === DEPENDABOT_LOGIN)
+  if (!checkProvenance({ headSha: target, commits: updates }).ok || commits[0]?.sha !== target ||
+      commits.at(-1)?.sha !== pull.head.sha || !(await confirmedPush(api, pull.head, GITHUB_ACTIONS_LOGIN))) {
+    return { manual: true, blocker: 'Kan ikke bekrefte historikken fra Dependabot og GitHub Actions.' }
   }
   return { target }
 }
@@ -1013,10 +1073,10 @@ async function validateAgain({ api, core, pull, defaultBranch }) {
   if (!lines.some((line) => line.startsWith('<!-- dependency-validation-result '))) return
   const checksLine = lines.find((line) => line.startsWith('- Kontroll av publiserte GitHub-sjekker og statuser: '))
   if (!checksLine || checksLine.endsWith(': bestått')) return
-  const runs = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: pull.head.sha, per_page: 100 })
-  const { data: combined } = await github.rest.repos.getCombinedStatusForRef({ owner, repo, ref: pull.head.sha })
+  const checks = await readChecks({ api, headSha: pull.head.sha })
+  if (summarizeChecks(checks).state !== 'success') return
+  const { checkRuns: runs, combinedStatus: combined } = checks
   const statuses = combined.statuses ?? []
-  if (runs.some((run) => run.status !== 'completed' || !GREEN_CONCLUSIONS.has(run.conclusion))) return
   if (statuses.some((status) => status.state !== 'success')) return
   const times = [...runs.map((run) => run.completed_at), ...statuses.map((status) => status.updated_at)]
     .map(Date.parse)
@@ -1037,20 +1097,23 @@ async function validateAgain({ api, core, pull, defaultBranch }) {
   core.info(`PR #${pull_number}: CI er grønn etter forrige validering. Validerer ${pull.head.sha} på nytt.`)
 }
 
-const COPILOT_FIX_COMMAND = /^\/copilot-fix(?:\s+([\s\S]*))?$/
+const DEPENDENATOR_COMMAND = /^\/dependenator(?:\s+([\s\S]*))?$/
 const MAX_INSTRUCTION_LENGTH = 4000
 
 // Runs when someone comments on a PR. Starts the workflow with the text after
-// /copilot-fix as an instruction, when the author can write to the repository.
+// /dependenator as an instruction, when the author can write to the repository.
 async function startCopilotFixFromCommand({ github, context, core, defaultBranch, workflowFile }) {
   const { owner, repo } = context.repo
   const { issue, comment } = context.payload
   // An edited comment would start the same request again.
-  if (context.payload.action !== 'created') return core.info('Bare nye kommentarer kan starte /copilot-fix.')
-  const match = comment?.body?.trim().match(COPILOT_FIX_COMMAND)
-  if (!match) return core.info('Kommentaren starter ikke med /copilot-fix.')
-  if (!issue?.pull_request) return core.info('/copilot-fix gjelder bare PR-er.')
+  if (context.payload.action !== 'created') return core.info('Bare nye kommentarer kan starte /dependenator.')
+  const match = comment?.body?.trim().match(DEPENDENATOR_COMMAND)
+  if (!match) return core.info('Kommentaren starter ikke med /dependenator.')
+  if (!issue?.pull_request) return core.info('/dependenator gjelder bare PR-er.')
   const login = comment.user?.login
+  if (!login || comment.user.type !== 'User' || login !== context.actor) {
+    return core.info('Bare en personlig kommentar fra forfatteren kan starte /dependenator.')
+  }
   const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username: login })
   if (!['admin', 'write'].includes(access.permission)) {
     return core.info(`Kommentar ${comment.id}: forfatteren har ikke skrivetilgang til repoet.`)
@@ -1060,7 +1123,7 @@ async function startCopilotFixFromCommand({ github, context, core, defaultBranch
   if (reason) return core.info(`PR #${issue.number} hoppes over: ${reason}.`)
   const text = (match[1] ?? '').trim() || 'Analyser PR-en på nytt.'
   const instruction = `Fra @${login}: ${text}`.slice(0, MAX_INSTRUCTION_LENGTH)
-  core.info(`Kommentar ${comment.id} ba om /copilot-fix på PR #${issue.number}. Starter workflowen.`)
+  core.info(`Kommentar ${comment.id} ba om /dependenator på PR #${issue.number}. Starter workflowen.`)
   await github.rest.actions.createWorkflowDispatch({
     owner,
     repo,

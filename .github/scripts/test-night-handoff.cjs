@@ -161,9 +161,16 @@ test('bare rapportjobben i konsumentmalen kan bytte reviewstatus', () => {
   const file = path.join(__dirname, '../../docs/templates/dependency-validation.yaml')
   const ruby = 'puts JSON.generate(YAML.safe_load(File.read(ARGV[0])).fetch("jobs"))'
   const jobs = JSON.parse(execFileSync('ruby', ['-rjson', '-ryaml', '-e', ruby, file], { encoding: 'utf8' }))
-  assert.deepEqual(jobs.report.permissions, { actions: 'read', checks: 'write', contents: 'write', 'pull-requests': 'write' })
+  assert.deepEqual(jobs.report.permissions, { actions: 'read', contents: 'write', 'pull-requests': 'write' })
   assert.ok(Object.values(jobs.validate.permissions).every(permission => permission === 'read'))
   assert.deepEqual(jobs.report.steps.map(step => step.uses), [
     'navikt/teamesyfo-github-actions-workflows/actions/dependency-validation-report@<full commit SHA>',
   ])
+})
+
+test('bare en automatisk bestilling uten instruks kan starte neste PR', () => {
+  const ruby = 'puts YAML.safe_load(File.read(ARGV[0]).split(/^---\\s*$/, 3)[1]).fetch("jobs").fetch("finalize").fetch("steps").last.fetch("if")'
+  const condition = execFileSync('ruby', ['-ryaml', '-e', ruby, filename], { encoding: 'utf8' })
+  assert.ok(condition.includes("steps.label.outputs.labelled == 'true'"))
+  assert.ok(condition.includes("github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && github.actor_id == '41898282' && !github.event.inputs.instruction"))
 })

@@ -45,7 +45,7 @@ The same rule decides which updates the `automerge` job merges and which updates
 | Patch or minor update, in every ecosystem | ✅ Yes, through the merge queue | Every update in a grouped PR must be automergeable |
 | GitHub action pinned to a commit that moves to a new commit | ✅ Yes, through the merge queue | Dependabot gives no update type for such an update. The pull request may change only workflows and action manifests |
 | Major update, also of GitHub Actions | ❌ No | Copilot review, then a human decides |
-| Update of `navikt/teamesyfo-github-actions-workflows` | ❌ No | Copilot review, then a human decides. The pin decides which code runs with the App key |
+| Update of `navikt/teamesyfo-github-actions-workflows` or `navikt/dependenator` | ❌ No | Copilot review, then a human decides. The pin decides which code runs with the App key |
 | Update without valid Dependabot metadata in the commit | ❌ No | Copilot review, then a human decides |
 
 The update types come from the metadata block that Dependabot adds to its commit message. Every entry in the block must have a name and a version that are not empty or `null`, and no field may occur twice in an entry. Otherwise the update is left for a human. A major update of a GitHub action can change its inputs, outputs or permissions, so the policy treats it as any other major update.
@@ -66,7 +66,7 @@ The `automerge` job runs only on the schedule or on a manual run on the default 
 - It has exactly one commit. The commit matches the head SHA, has `dependabot[bot]` as author and `web-flow` as committer, and carries a verified signature. GitHub's latest repository activity for the exact head ref must record a branch creation, push or force push by Dependabot with that SHA as its result. A missing or mismatched record prevents approval.
 - No reviewer's latest review requests changes.
 - GitHub reports no merge conflict.
-- At least one required status check has reported on the head commit, and every required check that has reported has succeeded, been skipped or concluded neutral. The rulesets and branch protection of the repository decide which checks are required.
+- At least one required check must succeed on the current head. Other reported required checks must succeed, be skipped or conclude neutral. Required GitHub Actions checks must come from a recognized push, PR, review or deployment event. Scheduled and manually dispatched checks cannot supply this evidence. The rulesets and branch protection of the repository decide which checks are required.
 - On the head commit, no check run, commit status or workflow run has failed, been cancelled or timed out, none is still running, and at least one has succeeded. Skipped and neutral checks do not count as successful. A cancelled workflow run stops counting when the same workflow has started a newer run for the same event and branch, for example after the pull request was reopened. A newer run does not replace a run that failed or timed out. That run blocks until someone re-runs it and it succeeds.
 - The default branch has a merge queue. The pull request is not in the queue, and its head commit has never been in the queue. See [Merge queue](#merge-queue).
 - The merge window is open. Scheduled runs pause on Saturdays, Sundays, 1 May, 17 May and from 24 December to 1 January (Europe/Oslo). Setting `nightly: true` also limits scheduled approvals and new merge queue entries to 02:00–06:59 Oslo time. The default is `false`. A manual run (`workflow_dispatch`) ignores the merge window.
@@ -85,7 +85,7 @@ If the workflow cannot add the pull request to the queue after approval, it trie
 
 The `review` job runs on the same triggers as the `automerge` job. It uses only `GITHUB_TOKEN` with `contents: read` and `pull-requests: write`. It needs neither the environment nor the App key, and it never approves.
 
-Set the input `copilot-review: false` to turn the job off. A review that `github-actions[bot]` requests gets no GitHub MCP tools and no web search, so it cannot read the upstream release notes. A repository that runs [dependabot-copilot-fix](dependabot-copilot-fix.md) gets a better analysis from that workflow, and should turn the review off:
+Set the input `copilot-review: false` to turn the job off. A review that `github-actions[bot]` requests gets no GitHub MCP tools and no web search, so it cannot read the upstream release notes. A repository that runs [Dependenator](dependabot-copilot-fix.md) gets a better analysis from that workflow, and should turn the review off:
 
 ```yaml
     uses: navikt/teamesyfo-github-actions-workflows/.github/workflows/dependabot-automerge-v2.yaml@<full commit SHA> # vX.Y.Z

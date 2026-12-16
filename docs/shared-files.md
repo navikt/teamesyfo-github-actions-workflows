@@ -15,7 +15,7 @@ Repoene står i [`.github/shared-files.yaml`](../.github/shared-files.yaml).
 
 Denne filen gir Copilot code review stispesifikke instrukser for avhengighetsoppdateringer. Copilot leser filen fra PR-ens head-branch. Organisasjonsinstrukser gjelder på organisasjonsnivå. [Instrukser for Copilot](https://docs.github.com/en/copilot/concepts/prompting-and-context/custom-instructions)
 
-Den agentiske workflowen `dependabot-copilot-fix` har en egen import og en kompilert workflow i konsumentrepoet. Følg [installasjons- og oppgraderingsguiden](dependabot-copilot-fix.md) for å endre hvilken versjon som kjører der.
+Dependenator har en egen import og en kompilert workflow i konsumentrepoet. Følg [installasjons- og oppgraderingsguiden](dependabot-copilot-fix.md) for å endre hvilken versjon som kjører der.
 
 ## Lokale regler
 

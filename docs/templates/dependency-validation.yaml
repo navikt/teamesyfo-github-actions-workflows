@@ -51,8 +51,6 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read
-      # Sets the required checks when PR CI waits for approval.
-      checks: write
       # GitHub requires contents: write to change a PR's draft status.
       contents: write
       pull-requests: write

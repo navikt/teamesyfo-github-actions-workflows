@@ -1,6 +1,6 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
-const { execFileSync } = require('node:child_process')
+const { execFileSync, spawnSync } = require('node:child_process')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -39,4 +39,32 @@ test('any other neutral or failed aggregate check fails', () => {
 test('a successful aggregate check and a missing check keep their meaning', () => {
   assert.equal(classify([codeql('success', 'No new alerts')]), 'success')
   assert.equal(classify([]), 'absent')
+})
+
+test('local CodeQL summaries bind each digest and count to the expected revision and language', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'findings-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const script = path.join(__dirname, 'findings.py')
+  const file = name => path.join(dir, name)
+  const base = 'b'.repeat(40)
+  const env = { ...process.env, BASE_SHA: base, HEAD_SHA: sha, LANGUAGE: 'actions', TARGET: sha }
+  const run = { tool: { driver: { name: 'CodeQL' } }, results: [{ ruleId: 'rule', message: {}, locations: [] }] }
+  fs.writeFileSync(file('scan.sarif'), JSON.stringify({ runs: [run] }))
+  const summary = JSON.parse(execFileSync('python3', ['-I', script, 'summarize', dir], { env }))
+  const digest = Object.keys(summary.findings)[0]
+  const head = file('dependency-scan-head-actions.json')
+  const compare = () => spawnSync('python3', ['-I', script, 'compare', dir, '["actions"]'], { env, encoding: 'utf8' })
+  fs.writeFileSync(file('dependency-scan-base-actions.json'), JSON.stringify({ ...summary, sha: base }))
+  assert.notEqual(compare().status, 0)
+  fs.writeFileSync(head, JSON.stringify(summary))
+  assert.equal(compare().status, 0)
+  for (const change of [{ sha: base }, { language: 'java-kotlin' }, { findings: { [digest]: -1 } },
+    { findings: { [digest]: true } }, { findings: [] }, { findings: { name: 1 } }, { findings: { [digest]: 2 } }]) {
+    fs.writeFileSync(head, JSON.stringify({ ...summary, ...change }))
+    assert.notEqual(compare().status, 0)
+  }
+  fs.unlinkSync(head)
+  fs.writeFileSync(file('other.json'), JSON.stringify(summary))
+  fs.symlinkSync(file('other.json'), head)
+  assert.notEqual(compare().status, 0)
 })
