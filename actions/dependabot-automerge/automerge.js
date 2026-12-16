@@ -3,7 +3,7 @@
 const DEPENDABOT_LOGIN = 'dependabot[bot]'
 const AUTOMERGEABLE_UPDATE_TYPES = new Set(['version-update:semver-patch', 'version-update:semver-minor'])
 const COMMIT_SHA = /^[0-9a-f]{40}$/
-const SELF_REPOSITORY = 'navikt/teamesyfo-github-actions-workflows'
+const WORKFLOW_REPOSITORIES = ['navikt/teamesyfo-github-actions-workflows', 'navikt/dependenator']
 // GitHub lists at most this many files of a pull request.
 const MAX_LISTED_FILES = 3000
 const FAILING_CONCLUSIONS = new Set([
@@ -71,9 +71,9 @@ function parseUpdatedDependencies(message) {
   return dependencies
 }
 
-function isSelf(name) {
+function isWorkflowDependency(name) {
   const lowerName = name.toLowerCase()
-  return lowerName === SELF_REPOSITORY || lowerName.startsWith(`${SELF_REPOSITORY}/`)
+  return WORKFLOW_REPOSITORIES.some((repo) => lowerName === repo || lowerName.startsWith(`${repo}/`))
 }
 
 // The one rule for every ecosystem, shared by the merge and the review steps:
@@ -81,14 +81,15 @@ function isSelf(name) {
 // update, or a GitHub action that moves to a new commit. Dependabot gives no
 // update type for an action pinned to a commit without a version comment.
 // Everything else, also any other missing update type, needs a review. An
-// update of this repository always needs a review, because the pin decides
-// which code runs with the App key.
+// update of either workflow repository needs review during the migration.
 function classifyUpdate(dependencies, ecosystem) {
   if (!dependencies?.length) {
     return { automerge: false, reason: 'the commit has no Dependabot metadata' }
   }
-  const self = dependencies.find((dependency) => isSelf(dependency.name))
-  if (self) return { automerge: false, reason: `${self.name} is from the repository that holds this workflow` }
+  if (ecosystem === 'unconfirmed_files') return { automerge: false, reason: 'the file list does not confirm the update' }
+  if (ecosystem === 'compiled_workflow') return { automerge: false, reason: 'a generated workflow requires review' }
+  const workflow = dependencies.find((dependency) => isWorkflowDependency(dependency.name))
+  if (workflow) return { automerge: false, reason: `${workflow.name} is from a protected workflow repository` }
   const isActionCommitUpdate = (dependency) =>
     ecosystem === 'github_actions' && !dependency.updateType && COMMIT_SHA.test(dependency.version)
   const blocking = dependencies.find(
@@ -103,17 +104,18 @@ function classifyUpdate(dependencies, ecosystem) {
   return { automerge: true, reason: 'all updates are patch, minor or GitHub Actions commit updates' }
 }
 
-// Dependabot names its branches dependabot/<ecosystem>/... by default, but a
-// repository can configure the name. GitHub Actions is the only ecosystem with
-// its own rule, so it counts only when every changed file is a workflow or an
-// action manifest. Otherwise the ecosystem is unknown.
+// Check both names of a rename on every branch. A single action pin in a
+// compiled workflow can drift from its source and must be reviewed manually.
 async function dependabotEcosystem({ github, owner, repo, pull_number }, pull) {
   const ecosystem = pull.head.ref.split('/')[1]
-  if (ecosystem !== 'github_actions') return ecosystem
   const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number, per_page: 100 })
+  if (!files.length || files.length >= MAX_LISTED_FILES ||
+      (pull.changed_files !== undefined && pull.changed_files !== files.length)) return 'unconfirmed_files'
   const paths = files.flatMap((file) => [file.filename, file.previous_filename ?? file.filename])
-  const onlyActionFiles = files.length > 0 && files.length < MAX_LISTED_FILES && paths.every(isActionFile)
-  return onlyActionFiles ? ecosystem : null
+  if (paths.some((path) => !path || typeof path !== 'string')) return 'unconfirmed_files'
+  if (paths.some((path) => /^\.github\/workflows\/[^/]+\.lock\.ya?ml$/.test(path))) return 'compiled_workflow'
+  if (ecosystem === 'github_actions') return paths.every(isActionFile) ? ecosystem : 'unconfirmed_files'
+  return paths.some(isActionFile) ? 'unconfirmed_files' : ecosystem
 }
 
 function isActionFile(path) {
