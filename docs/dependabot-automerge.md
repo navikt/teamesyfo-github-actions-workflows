@@ -1,9 +1,7 @@
 # Automatisk fletting med Dependenator
 
-[Dependenator](https://github.com/navikt/dependenator) har overtatt automatisk fletting. Følg [oppsettet for automerge](https://github.com/navikt/dependenator/blob/main/docs/automerge.md) for å prøve lesemodus og kontrollere merge-køen før aktivering.
+[Prøv automerge i lesemodus](https://github.com/navikt/dependenator/blob/main/docs/automerge.md#prøv-lesemodus) for å se hvilke Dependabot-PR-er som kan gå i merge-køen. Lesemodus krever ingen appnøkkel.
 
-Bruker dere `dependabot-automerge-v2.yaml` fra en eldre versjon av dette repoet? Følg [direkte overgang fra eSyfo](https://github.com/navikt/dependenator/blob/main/docs/migrering.md#direkte-overgang-fra-esyfo). Stans den gamle jobben og kontroller appgodkjenninger og merge-kø før den nye får skrivetilgang.
-
-## Releases
-
-Se [versjonering av felles workflows](../README.md#versjoner) og [utgivelser av Dependenator](https://github.com/navikt/dependenator/releases).
+- [Sett opp teamets GitHub App og kontroller køen](https://github.com/navikt/dependenator/blob/main/docs/automerge.md#bruk-teamets-app)
+- [Finn ut hvorfor en grønn PR blir stående](https://github.com/navikt/dependenator/blob/main/docs/automerge.md#når-en-pr-blir-stående)
+- [Oppgrader Dependenator](https://github.com/navikt/dependenator/blob/main/docs/migrering.md#oppgrader-dependenator)
