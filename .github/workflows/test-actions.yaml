@@ -1,8 +1,7 @@
 name: Test actions
 
 # Runs without secrets and with a read-only token, also for Dependabot PRs.
-# Make "Unit tests" a required status check on main:
-# dependabot-automerge-v2.yaml merges nothing without a required check.
+# Keep "Unit tests" as a required status check on main for pull requests and the merge queue.
 
 on:
   pull_request:
@@ -31,35 +30,11 @@ jobs:
         with:
           node-version: 24
 
-      - name: Test dependabot-automerge
-        run: node --test actions/dependabot-automerge/automerge.test.js actions/dependabot-automerge/copilot-fix/package-json.test.js actions/dependabot-automerge/copilot-fix/manifests.test.js
-
-      - name: Test dependency validation reporting
-        run: node --test actions/dependency-validation-report/report.test.js .github/scripts/test-night-handoff.cjs .github/scripts/test-reset-conflicts.cjs
-
-      - name: Test Node version selection and CodeQL Kotlin fallback
-        run: node --test .github/scripts/dependency-validation/node-version.test.cjs actions/codeql-kotlin-build/build.test.cjs
-
-      - name: Test CodeQL pull request alerts
-        run: node --test .github/scripts/dependency-validation/open-alerts.test.cjs .github/scripts/dependency-validation/code-scanning.test.cjs
-
-      - name: Test registry package selection
-        run: ruby .github/scripts/dependency-validation/registry-packages.test.rb
-
-      - name: Test the validation install check
-        run: node --test .github/scripts/dependency-validation/install-pnpm.test.cjs .github/scripts/dependency-validation/prefetch-pnpm.test.cjs
-
-      - name: Test the package update workflow
-        run: |
-          ruby .github/scripts/test-copilot-fix-install.rb
-          ruby .github/scripts/test-copilot-fix-workflow.rb
+      - name: Test CodeQL Kotlin fallback
+        run: node --test actions/codeql-kotlin-build/build.test.cjs
 
       - name: Test gradle-constraint-check
         run: node --test actions/gradle-constraint-check/constraint-check.test.js
-
-      # Uses the public npm registry.
-      - name: Test the lockfile update in copilot-fix
-        run: bash actions/dependabot-automerge/copilot-fix/lockfile.test.sh
 
   gradle-constraint-check:
     name: Gradle constraint check fixture
