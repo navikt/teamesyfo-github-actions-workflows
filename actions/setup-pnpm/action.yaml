@@ -17,6 +17,7 @@ runs:
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
       with:
         node-version: ${{ inputs.node-version }}
+        check-latest: true
         cache: pnpm
         # pnpm 12 ignores env variables in the repository .npmrc, so the token
         # goes in the user-level .npmrc that setup-node writes.
