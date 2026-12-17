@@ -15,7 +15,7 @@ Repoene står i [`.github/shared-files.yaml`](../.github/shared-files.yaml).
 
 Denne filen gir Copilot code review stispesifikke instrukser for avhengighetsoppdateringer. Copilot leser filen fra PR-ens head-branch. Organisasjonsinstrukser gjelder på organisasjonsnivå. [Instrukser for Copilot](https://docs.github.com/en/copilot/concepts/prompting-and-context/custom-instructions)
 
-Den agentiske workflowen `dependabot-copilot-fix` har en egen import og en kompilert workflow i konsumentrepoet. Følg [installasjons- og oppgraderingsguiden](dependabot-copilot-fix.md) for å endre hvilken versjon som kjører der.
+[Dependenator](https://github.com/navikt/dependenator) har eget oppsett i hvert repo. Se [oppgraderingsguiden](https://github.com/navikt/dependenator/blob/main/docs/migrering.md#oppgrader-dependenator) for å endre hvilken versjon som kjører der.
 
 ## Lokale regler
 
@@ -52,7 +52,7 @@ GitHub oppretter branchen bare hvis navnet er ledig. En avbrutt kjøring etter d
 2. Etter merge, start en tørrkjøring og les summary. Bruk først `repositories` med ett navngitt repo, og kjør deretter med `apply` for samme utvalg.
 3. Les diffen mot den gamle filen før merge. Flytt eventuelle regler repoet fortsatt trenger til en separat instruksjonsfil. Når piloten er gjennomgått, velg de øvrige repoene.
 
-En åpen Dependabot-PR får nye reviewinstruksjoner ved neste rebase. Se [veiledningen om Dependabot](dependabot-automerge.md).
+En åpen Dependabot-PR får nye reviewinstruksjoner ved neste rebase.
 
 ## Oppsett av GitHub-appene
 
@@ -75,7 +75,7 @@ Tokenene som jobbene lager, gjelder bare repoene i manifestet, eller repoene utr
 
 I dette repoet:
 
-1. Opprett miljøene `shared-files-read` og `shared-files-rollout` i Settings -> Environments. Begrens begge til default-branchen under **Deployment branches and tags** ved å velge **Selected branches and tags** og legge bare til default-branchen. Ikke legg required reviewers på `shared-files-read`, fordi avvikssjekken kjører etter tidsplan. `shared-files-rollout` kan ha required reviewers. Test miljøene slik [docs/dependabot-automerge.md](dependabot-automerge.md#quick-start) beskriver, før du legger inn nøklene. Kjører en jobb før miljøet finnes, oppretter GitHub miljøet uten branchregler.
+1. Opprett miljøene `shared-files-read` og `shared-files-rollout` i Settings -> Environments. Begrens begge til default-branchen under **Deployment branches and tags** ved å velge **Selected branches and tags** og legge bare til default-branchen. Ikke legg required reviewers på `shared-files-read`, fordi avvikssjekken kjører etter tidsplan. `shared-files-rollout` kan ha required reviewers. Test hvert miljø med en midlertidig jobb uten hemmeligheter fra en annen gren. Kontroller at GitHub avviser jobben før du legger inn nøklene. Kjører en jobb før miljøet finnes, oppretter GitHub miljøet uten branchregler.
 2. Legg inn **miljøvariabelen** `SHARED_FILES_APP_CLIENT_ID` og **miljøhemmeligheten** `SHARED_FILES_APP_PRIVATE_KEY` i hvert miljø. I hvert miljø skal de høre til appen for det miljøet. Legg aldri nøkkelen til skrive-appen i `shared-files-read`.
 
 ## Kjøre lokalt
