@@ -31,8 +31,6 @@ flowchart TD
 | `run-e2e-tests`             | Nei       | Sett til `true` for å kjøre Playwright-E2E med `pnpm`. |
 | `enable-next-deployment-id` | Nei       | Sett til `true` for å aktivere Next.js deploymentId/version skew protection. Standard er `false`. |
 
-Med en hovedversjon som `26` sjekker workflowen etter den nyeste tilgjengelige Node.js-versjonen innenfor den hovedversjonen før den bruker runnerens cache. En eksakt versjon som `26.15.0` velger fortsatt bare den versjonen.
-
 ## Repository secrets
 | Secret                       | Påkrevd | Beskrivelse                                                                                                                                                                            |
 | ---------------------------- |---------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
