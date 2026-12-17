@@ -31,7 +31,7 @@ Dette repoet samler reusable workflows og composite actions for Team eSyfo sine 
 
 ## Dependabot
 
-[Dependenator](https://github.com/navikt/dependenator) håndterer vurdering, rettelser, validering og valgfri automatisk fletting av Dependabot-PR-er. Bruk [migreringsguiden](https://github.com/navikt/dependenator/blob/main/docs/migrering.md#direkte-overgang-fra-esyfo) før dere oppgraderer et repo som bruker de gamle arbeidsflytene for Dependabot.
+[Dependenator](https://github.com/navikt/dependenator) håndterer vurdering, rettelser, validering og valgfri automatisk fletting av Dependabot-PR-er. Se [hurtigstarten](https://github.com/navikt/dependenator#kom-i-gang) for nye repoer eller [oppgrader en eksisterende installasjon](https://github.com/navikt/dependenator/blob/main/docs/migrering.md#oppgrader-dependenator).
 
 ## Delte filer i teamets repoer
 

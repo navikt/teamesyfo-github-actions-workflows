@@ -1,5 +1,5 @@
 # Vurdering og rettelser med Dependenator
 
-[Dependenator](https://github.com/navikt/dependenator) har overtatt vurdering, rettelser og validering av Dependabot-PR-er. Se [hurtigstarten](https://github.com/navikt/dependenator#kom-i-gang) for nye repoer.
+Skriv `/dependenator` i en ny kommentar på en Dependabot-PR i et repo med Dependenator. [Se et eksempel på en vurdering](https://github.com/navikt/dependenator/blob/main/docs/agent.md#hva-får-du-tilbake) og hvordan dere følger opp tester og rettelser.
 
-Ved overgang fra en eldre versjon må dere ta vare på lokale testkommandoer og avvente pågående valideringer. Følg [migreringsguiden](https://github.com/navikt/dependenator/blob/main/docs/migrering.md#direkte-overgang-fra-esyfo) for å bytte oppsett i én PR.
+For nye repoer, følg [hurtigstarten](https://github.com/navikt/dependenator#kom-i-gang).
