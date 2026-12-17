@@ -1,0 +1,12 @@
+{
+  "nightly": false,
+  "automerge": "preview",
+  "allowNais": false,
+  "java": "25",
+  "gradleDirectory": "",
+  "command": "",
+  "network": [],
+  "instructions": "",
+  "profile": "off",
+  "ref": "156c3f680b6c5e2f8d611c7cc49c46ba5603d59b"
+}

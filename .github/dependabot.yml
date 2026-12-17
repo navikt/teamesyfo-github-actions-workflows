@@ -5,5 +5,10 @@ updates:
     directories:
       - "/"
       - "/actions/*"
+    exclude-paths:
+      - ".github/workflows/dependenator-automerge.yaml"
+      - ".github/workflows/dependabot-automerge-caller.yaml"
     schedule:
       interval: daily
+      time: "01:05"
+      timezone: Europe/Oslo
