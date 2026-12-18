@@ -10,7 +10,6 @@ Dette repoet samler reusable workflows og composite actions for Team eSyfo sine 
 | `.github/workflows/jar-app.yaml`              | JVM-workflow for `shadowJar`-baserte apper i GCP.                                                                             | [docs/jvm-app.md](docs/jvm-app.md)                           |
 | `.github/workflows/gradle-dependency-submission.yaml` | Sender Gradle-avhengighetsgrafen for `runtimeClasspath` til GitHub, slik at Dependabot varsler om sårbare Maven-biblioteker. For repoer som ikke bruker `jar-app.yaml`. | [docs/gradle-dependency-submission.md](docs/gradle-dependency-submission.md) |
 | `.github/workflows/gradle-constraint-check.yaml` | Opt-in. Finner Gradle-constraints, for eksempel sikkerhetsgulv for LZ4 og Snappy, som ikke lenger endrer hvilken versjon Gradle velger, og holder ett issue oppdatert. | [docs/gradle-constraint-check.md](docs/gradle-constraint-check.md) |
-| `.github/workflows/next-app.yaml`             | **Legacy!** Next.js-workflow med `npm`, `actions/npm-cached` og `actions/next-to-docker`. **New apps shall not use npm!**     | [docs/next-app.md](docs/next-app.md)                         |
 | `.github/workflows/boot-jar-app.yaml`         | **Legacy!** JVM-workflow for `bootJar`-baserte apper i GCP.                                                                   | [docs/jvm-app.md](docs/jvm-app.md)                           |
 
 ## Composite actions
@@ -25,9 +24,7 @@ Dette repoet samler reusable workflows og composite actions for Team eSyfo sine 
 | `actions/gradle-constraint-check` | Motoren i `gradle-constraint-check.yaml`. Løser Gradle-classpath med og uten de sjekkede constraintene. Brukes gjennom workflowen, ikke direkte. |
 | `actions/gradle-constraint-check/report` | Oppdaterer issuet fra `gradle-constraint-check.yaml`. Brukes gjennom workflowen, ikke direkte. |
 | `actions/playwright-e2e`     | Installerer Playwright-browsere, kjører E2E-tester og laster opp rapport.                                     |
-| `actions/next-to-docker`     | **Legacy!** Setter opp `npm`, bygger Next.js-appen, laster opp statiske filer til CDN og bygger Docker-image. |
 | `actions/boot-jar-to-docker` | **Legacy!** Bygger `bootJar` og bygger Docker-image.                                                          |
-| `actions/npm-cached`         | **Legacy!** Setter opp Node.js og installerer `npm`-avhengigheter med cache.                                  |
 
 ## Dependabot
 
