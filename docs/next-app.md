@@ -1,10 +1,6 @@
 # Next.js-workflow
 
-`next-app-v2.yaml` er den anbefalte og akktive workflowen for Next.js-apper i dette repoet. `next-app.yaml` er legacy, bygger på npm og fjernes snart.
-
-## Aktiv next-workflow
-
-`next-app-v2.yaml` kjører lint og tester, bygger appen for dev, demo og prod, og deployer til riktig miljø. Workflowen støtter også demo-brancher med egen ingress og bruker `nais/nais-demo.yaml` for demo-deploy.
+`next-app-v2.yaml` bruker `pnpm` til å kjøre lint og tester og bygge appen for dev, demo og prod. Workflowen deployer til riktig miljø, støtter demo-brancher med egen ingress og bruker `nais/nais-demo.yaml` for demo-deploy.
 
 Hovedflyten i `next-app-v2.yaml` ser slik ut
 
